@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
+import { verifyPublicPackage } from './verify-public-package.mjs';
 
 const ROOT = process.cwd();
 const args = process.argv.slice(2);
@@ -193,6 +194,23 @@ const commit = (() => {
 const manifest = { version, commit, builtAt: new Date().toISOString(), files };
 writeFileSync(path.join(BUILD, 'build-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 console.log(`构建清单: ${Object.keys(files).length} 个文件, version=${version}, commit=${commit}`);
+
+// ---------------------------------------------------------------------------
+// Public package post-mortem: refuse to ship credentials.
+// ---------------------------------------------------------------------------
+if (process.env.MMCAS_PACK_INJECT_TEST_SECRET === '1') {
+  mkdirSync(path.join(PKG, 'secrets'), { recursive: true });
+  writeFileSync(path.join(PKG, 'secrets', 'id_ed25519'), 'test-secret\n');
+}
+const verification = verifyPublicPackage(BUILD);
+if (!verification.ok) {
+  console.error('[pack] public package verification FAILED:');
+  for (const violation of verification.violations) {
+    console.error(`  - ${violation.file}: ${violation.message}`);
+  }
+  process.exit(1);
+}
+console.log('[pack] public package verification OK');
 
 // ---------------------------------------------------------------------------
 // Zip

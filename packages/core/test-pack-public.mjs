@@ -75,6 +75,14 @@ console.log('\n[PK2] 拒绝旧角色/edition');
   check('PK2 --edition exit2', edition.status === 2, `${edition.status} ${(edition.stderr || '').slice(0, 120)}`);
 }
 
+console.log('\n[PK3] 验尸阻断泄露');
+{
+  const injected = run(['--out', path.join(ROOT, 'out-secret'), '--no-zip'], { MMCAS_PACK_INJECT_TEST_SECRET: '1' });
+  const output = (injected.stdout || '') + (injected.stderr || '');
+  check('PK3 exit1', injected.status === 1, String(injected.status));
+  check('PK3 报告 pkg/secrets 违规', /verification FAILED/i.test(output) && /pkg[\\/]secrets/.test(output), output.slice(-400));
+}
+
 rmSync(ROOT, { recursive: true, force: true });
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 if (fail) process.exit(1);
