@@ -33,8 +33,8 @@ jobs:
         shell: bash
         run: bash scripts/download-vendor.sh
 
-      - name: Run test suite
-        run: node scripts/test-all.mjs
+      - name: Run test suite (Windows port remap)
+        run: node scripts/test-all-mapped.mjs
 
       - name: Build public release
         run: node scripts/pack.mjs --out build

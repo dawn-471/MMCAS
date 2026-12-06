@@ -60,6 +60,7 @@ export function collectReleaseChecks({ root = process.cwd(), tag = '', zip = '',
 
   let verifyDir = dir ? path.resolve(dir) : '';
   let extracted = '';
+  let manifest = null;
   try {
     if (!verifyDir && zip && existsSync(zip)) {
       extracted = extractZip(path.resolve(zip));
@@ -71,11 +72,23 @@ export function collectReleaseChecks({ root = process.cwd(), tag = '', zip = '',
       const verification = verifyPublicPackage(verifyDir);
       if (verification.ok) add('ok', 'public-package', `verified ${verifyDir}`);
       else add('fail', 'public-package', verification.violations.map((item) => `${item.file}: ${item.message}`).join('; '));
+      try { manifest = JSON.parse(readFileSync(path.join(verifyDir, 'build-manifest.json'), 'utf8')); } catch {}
     }
   } catch (error) {
     add('fail', 'public-package', String(error.message || error));
   } finally {
     if (extracted) rmSync(extracted, { recursive: true, force: true });
+  }
+
+  if (git) {
+    let expectedCommit = '';
+    const target = tag || 'HEAD';
+    const commit = spawnSync('git', ['rev-parse', '--short', target], { cwd: base, encoding: 'utf8' });
+    if (commit.status === 0) expectedCommit = String(commit.stdout || '').trim();
+    if (!manifest) add('fail', 'manifest-commit', 'build-manifest.json missing');
+    else if (!expectedCommit) add('fail', 'manifest-commit', `cannot resolve commit for ${target}`);
+    else if (manifest.commit !== expectedCommit) add('fail', 'manifest-commit', `manifest commit ${manifest.commit} != ${target} (${expectedCommit})`);
+    else add('ok', 'manifest-commit', `${manifest.commit} == ${target}`);
   }
 
   if (!zip) {
