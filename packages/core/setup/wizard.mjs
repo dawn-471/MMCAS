@@ -17,7 +17,12 @@ import { fileURLToPath } from 'node:url';
 import { runChecks } from './doctor-lib.mjs';
 import { validateTransport } from '../team/transport.mjs';
 import { openKeyBundle, readKeyBundle, writeKeyBundleFiles } from '../team/keybundle.mjs';
-import { applyWindowsAcl, writeSecret } from '../secrets/store.mjs';
+import { applyWindowsAcl, ensureRoleSecretsDir, writeSecret } from '../secrets/store.mjs';
+import {
+  ensureProfileLink, ensureProfileScaffold, getEntry, mergeProfileManifest,
+  readText, setEntryConfigScalars, upsertEntry, writeText, yamlScalar,
+} from '../profile-patch.mjs';
+import { normalizeTransport } from '../team/transport.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -330,6 +335,252 @@ export function writeTrialTeamJson(dir, role) {
   return file;
 }
 
+function trialWorkspaceSource(base) {
+  const packaged = path.join(base, 'pkg', 'core', 'demo', 'trial-workspace');
+  if (existsSync(packaged)) return packaged;
+  return path.resolve(HERE, '..', 'demo', 'trial-workspace');
+}
+
+function runPnpmInstall(profileDir, env) {
+  const command = env.ComSpec || 'cmd.exe';
+  const run = () => spawnSync(command, ['/d', '/s', '/c', 'pnpm install'], {
+    cwd: profileDir,
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 240000,
+  });
+  let result = run();
+  if (result.error || result.status !== 0) result = run();
+  if (result.error || result.status !== 0) {
+    throw new Error(`pnpm install 失败（${profileDir}）：${result.error?.message || result.stderr || result.stdout || `exit ${result.status}`}`);
+  }
+}
+
+function ensurePanelProfile(base, profileDir, panelPkg, env, onlyWeb = false) {
+  ensureProfileScaffold(profileDir, { name: `dsh-profile-${path.basename(profileDir)}`, bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] });
+  mergeProfileManifest(profileDir, {
+    name: `dsh-profile-${path.basename(profileDir)}`,
+    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@mmcas/dsh-panel'],
+    dependencies: { '@mmcas/dsh-panel': `link:${panelPkg.replace(/\\/g, '/')}` },
+  });
+  try { ensureProfileLink(profileDir, '@mmcas/dsh-panel', panelPkg); } catch {}
+  runPnpmInstall(profileDir, env);
+}
+
+function writeLaunchers(base, mode, role) {
+  const crlf = (lines) => lines.join('\r\n') + '\r\n';
+  const doctor = crlf([
+    '@echo off',
+    'setlocal',
+    'cd /d "%~dp0"',
+    'node pkg\\core\\setup\\doctor.mjs --json',
+    'pause',
+  ]);
+  writeFileSync(path.join(base, 'MMCAS-doctor.bat'), doctor);
+  if (mode === 'solo') {
+    const trial = crlf([
+      '@echo off',
+      'setlocal',
+      'cd /d "%~dp0"',
+      'set "DSH_HOME=%LOCALAPPDATA%\\mmcas\\dsh-home"',
+      'if not exist "config\\install-plan.json" (',
+      `  node pkg\\core\\setup\\wizard.mjs --mode solo --role ${role} --non-interactive --yes`,
+      ')',
+      'set "MMCAS_TRIAL=1"',
+      'dsh --profile web --no-open',
+    ]);
+    writeFileSync(path.join(base, 'MMCAS-Trial.bat'), trial);
+  } else {
+    const agent = crlf([
+      '@echo off',
+      'setlocal',
+      'cd /d "%~dp0"',
+      'set "DSH_HOME=%LOCALAPPDATA%\\mmcas\\dsh-home"',
+      'dsh --profile web --no-open',
+    ]);
+    writeFileSync(path.join(base, 'MMCAS-Agent.bat'), agent);
+  }
+}
+
+function createDesktopShortcut(base, mode, env) {
+  if (env.MMCAS_NO_SHORTCUT === '1' || process.platform !== 'win32') return;
+  const target = path.join(base, mode === 'solo' ? 'MMCAS-Trial.bat' : 'MMCAS-Agent.bat');
+  const name = mode === 'solo' ? 'MMCAS-Trial.lnk' : 'MMCAS-Agent.lnk';
+  const script = [
+    "$ws = New-Object -ComObject WScript.Shell",
+    `$s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\${name}')`,
+    `$s.TargetPath = '${target.replace(/'/g, "''")}'`,
+    `$s.WorkingDirectory = '${base.replace(/'/g, "''")}'`,
+    '$s.Save()',
+  ].join('; ');
+  spawnSync('powershell', ['-NoProfile', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+}
+
+export async function applyPlan(plan, args, options = {}) {
+  const env = options.env || process.env;
+  const base = path.resolve(args.base || plan.base || process.cwd());
+  const mmcasHome = path.resolve(args.mmcasHome);
+  const dshHome = path.resolve(args.dshHome);
+  const role = plan.role;
+  const panelPkg = path.join(base, 'pkg', 'plugins', 'dsh-panel-mmcas');
+  const coreDir = path.join(base, 'pkg', 'core');
+  const created = { trial: null, workspace: false, secrets: false, deployPublicKey: null };
+
+  if (plan.mode === 'solo') {
+    const trialDir = path.resolve(plan.trial?.workspace || path.join(mmcasHome, 'trial', 'workspace'));
+    const copy = copyTrialWorkspace(trialWorkspaceSource(base), trialDir);
+    created.trial = copy;
+    writeTrialTeamJson(trialDir, role);
+
+    const profileDir = path.join(dshHome, 'profiles', 'web');
+    ensureProfileScaffold(profileDir, { name: 'dsh-profile-web', bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] });
+    mergeProfileManifest(profileDir, {
+      name: 'dsh-profile-web',
+      bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@mmcas/dsh-panel'],
+      dependencies: { '@mmcas/dsh-panel': `link:${panelPkg.replace(/\\/g, '/')}` },
+      patchReload: 'startup',
+    });
+    try { ensureProfileLink(profileDir, '@mmcas/dsh-panel', panelPkg); } catch {}
+    let patch = readText(path.join(profileDir, 'cordis.patch.yml'), '# MMCAS profile patch\n[]\n');
+    const values = {
+      workspaceDir: trialDir.replace(/\\/g, '/'),
+      role,
+      coreDir: coreDir.replace(/\\/g, '/'),
+      autoSync: false,
+      a2a: false,
+    };
+    if (getEntry(patch, 'mmcas-panel')) patch = setEntryConfigScalars(patch, 'mmcas-panel', values);
+    else {
+      patch = upsertEntry(patch, 'mmcas-panel', [
+        '- id: mmcas-panel',
+        '  config:',
+        `    workspaceDir: ${yamlScalar(values.workspaceDir)}`,
+        `    role: ${yamlScalar(role)}`,
+        `    coreDir: ${yamlScalar(values.coreDir)}`,
+        '    autoSync: false',
+        '    a2a: false',
+      ].join('\n'));
+    }
+    writeText(path.join(profileDir, 'cordis.patch.yml'), patch);
+    runPnpmInstall(profileDir, env);
+  } else {
+    const secretsDir = path.resolve(plan.secretsDir || path.join(mmcasHome, 'secrets', role));
+    mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
+    applyWindowsAcl(secretsDir);
+    created.secrets = true;
+
+    if (options.invite) {
+      writeInviteSecrets(options.invite, secretsDir);
+    } else if (args.generateDeployKey && !existsSync(path.join(secretsDir, 'id_ed25519'))) {
+      const generated = generateDeployKey(secretsDir, role);
+      created.deployPublicKey = generated.publicKey;
+    }
+
+    let apiKey = args.apiKey || '';
+    if (!apiKey && args.apiKeyFile && existsSync(args.apiKeyFile)) apiKey = readFileSync(args.apiKeyFile, 'utf8').trim();
+    if (!apiKey && options.invite?.payload?.apiKey) apiKey = String(options.invite.payload.apiKey).trim();
+    if (!apiKey) {
+      try { apiKey = readFileSync(path.join(secretsDir, 'provider.key'), 'utf8').trim(); } catch {}
+    }
+    if (apiKey) {
+      writeSecret(mmcasHome, role, 'providerKey', apiKey + (apiKey.endsWith('\n') ? '' : '\n'));
+    }
+
+    if (plan.repo) writeFileSync(path.join(base, 'config', 'workspace-repo.txt'), String(plan.repo).trim() + '\n');
+
+    const workspace = path.join(base, 'workspace');
+    if (plan.repo && !existsSync(path.join(workspace, '.git'))) {
+      const clone = spawnSync('git', ['clone', plan.repo, workspace], { encoding: 'utf8', windowsHide: true, timeout: 300000, env });
+      if (clone.error || clone.status !== 0) {
+        throw new Error(`工作区克隆失败：${clone.error?.message || clone.stderr || clone.stdout || `exit ${clone.status}`}`);
+      }
+      created.workspace = true;
+    } else if (existsSync(path.join(workspace, '.git'))) {
+      spawnSync('git', ['-C', workspace, 'fetch', '--all'], { encoding: 'utf8', windowsHide: true, timeout: 120000, env });
+    }
+
+    const teamFile = path.join(workspace, 'team.json');
+    if (!existsSync(teamFile)) {
+      const transport = normalizeTransport({
+        profile: plan.transport || 'github-only',
+        relay: { enabled: plan.steps?.relay?.enabled === true, url: plan.steps?.relay?.url || '' },
+      });
+      const team = {
+        version: 1,
+        repo: plan.repo || '',
+        tailscale: { enabled: plan.steps?.tailscale?.enabled === true },
+        captain: role,
+        deputy: '',
+        permissions: { mode: 'equal' },
+        experts: { host: role, mode: 'off' },
+        transport,
+      };
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(teamFile, JSON.stringify(team, null, 2) + '\n');
+    }
+
+    const writeConfig = spawnSync(process.execPath, [
+      path.join(coreDir, 'write-config.mjs'),
+      '--role', role,
+      '--base', base,
+      '--dsh-home', dshHome,
+      '--secrets-dir', secretsDir,
+      ...(plan.repo ? ['--repo', plan.repo] : []),
+    ], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 300000,
+      env: { ...env, MMCAS_HOME: mmcasHome, MMCAS_MULTI_PRESET: '1' },
+    });
+    if (writeConfig.error || writeConfig.status !== 0) {
+      throw new Error(`write-config 失败：${writeConfig.error?.message || writeConfig.stderr || writeConfig.stdout || `exit ${writeConfig.status}`}`);
+    }
+
+    for (const profile of ['web', 'desktop']) {
+      const profileDir = path.join(dshHome, 'profiles', profile);
+      if (!existsSync(path.join(profileDir, 'package.json'))) continue;
+      ensurePanelProfile(base, profileDir, panelPkg, env);
+    }
+
+    if (apiKey) {
+      const provider = spawnSync(process.execPath, [
+        path.join(coreDir, 'switch-provider.mjs'), 'switch', 'deepseek',
+        '--config', path.join(base, 'config', 'providers.yaml'),
+        '--dsh-home', dshHome,
+        '--profiles', 'web,desktop',
+        '--credentials', path.join(dshHome, '.credentials.yaml'),
+        '--role', role,
+        '--api-key-file', path.join(secretsDir, 'provider.key'),
+      ], { encoding: 'utf8', windowsHide: true, timeout: 30000, env });
+      if (provider.error || provider.status !== 0) {
+        throw new Error(`switch-provider 失败：${provider.error?.message || provider.stderr || provider.stdout || `exit ${provider.status}`}`);
+      }
+    }
+  }
+
+  writeLaunchers(base, plan.mode, role);
+  createDesktopShortcut(base, plan.mode, env);
+
+  const checked = await runChecks({
+    root: base,
+    dshHome,
+    mmcasHome,
+    mode: plan.mode,
+    role,
+    env,
+    probe: false,
+  });
+  if (checked.counts.fail > 0) {
+    const failures = checked.results.filter((item) => item.level === 'fail').map((item) => `${item.id}: ${item.message}`).join('; ');
+    throw new Error(`doctor 未通过：${failures}`);
+  }
+
+  plan.appliedAt = new Date().toISOString();
+  writePlanAtomic(path.join(base, 'config', 'install-plan.json'), plan);
+  return { ok: true, appliedAt: plan.appliedAt, doctor: { counts: checked.counts }, created };
+}
+
 export async function preflight(args, options = {}) {
   const env = options.env || process.env;
   const result = await runChecks({
@@ -373,6 +624,18 @@ async function main() {
     console.log(usage());
     process.exit(0);
   }
+  let existingPlan = null;
+  if (args.apply) {
+    try { existingPlan = readPlan(args.base); } catch (error) {
+      console.error(`[mmcas] ${error.message}`);
+      process.exit(2);
+    }
+    if (!args.role) args.role = existingPlan.role;
+    args.mode = existingPlan.mode;
+    args.transport = existingPlan.transport;
+    if (!args.repo) args.repo = existingPlan.repo;
+    if (existingPlan.trial && existingPlan.trial.workspace) args.trialWorkspace = existingPlan.trial.workspace;
+  }
   if (!args.role && !args.nonInteractive) {
     console.log(`本机角色：${ROLES.join(' / ')}`);
     args.role = await ask('选择本机角色: ');
@@ -380,7 +643,9 @@ async function main() {
   let transportInfo;
   try {
     validateBasic(args);
-    transportInfo = await resolveTransport(args);
+    transportInfo = args.apply
+      ? { transport: args.transport, team: null }
+      : await resolveTransport(args);
   } catch (error) {
     console.error(`[mmcas] ${error.message}`);
     process.exit(2);
@@ -389,13 +654,15 @@ async function main() {
   args.transportTeam = transportInfo.team;
 
   let apiKeyInfo = null;
-  try {
-    apiKeyInfo = await collectApiKey(args);
-  } catch (error) {
-    console.error(`[mmcas] ${error.message}`);
-    process.exit(2);
+  if (!args.apply) {
+    try {
+      apiKeyInfo = await collectApiKey(args);
+    } catch (error) {
+      console.error(`[mmcas] ${error.message}`);
+      process.exit(2);
+    }
+    args.apiKey = apiKeyInfo ? apiKeyInfo.key : null;
   }
-  args.apiKey = apiKeyInfo ? apiKeyInfo.key : null;
 
   const checked = await preflight(args);
   const deferJson = args.json && (args.planOnly || args.apply);
@@ -427,15 +694,27 @@ async function main() {
     }
   }
   const planFile = path.join(args.base, 'config', 'install-plan.json');
+
   if (args.apply) {
-    // Task 4.7 replaces this branch with applyPlan().
-    try { readPlan(args.base); } catch (error) {
+    try {
+      const result = await applyPlan(existingPlan, args);
+      if (args.json) {
+        process.stdout.write(JSON.stringify({
+          ok: true, stage: 'apply', appliedAt: result.appliedAt,
+          doctor: result.doctor,
+          ...(result.created?.deployPublicKey ? { deployPublicKey: result.created.deployPublicKey } : {}),
+        }, null, 2) + '\n');
+      } else {
+        console.log(`\n安装完成：${result.appliedAt}`);
+        if (result.created?.deployPublicKey) console.log(`deploy public key:\n${result.created.deployPublicKey}`);
+      }
+      process.exit(0);
+    } catch (error) {
       console.error(`[mmcas] ${error.message}`);
-      process.exit(2);
+      process.exit(1);
     }
-    if (!args.json) console.log('\n安装计划已读取（apply 将在后续阶段实现）。');
-    process.exit(0);
   }
+
   const plan = buildPlan(args, { invite });
   if (args.planOnly) {
     writePlanAtomic(planFile, plan);
@@ -446,10 +725,25 @@ async function main() {
     }
     process.exit(0);
   }
-  // Normal run: Task 4.7 will write the plan and apply it.
+
   writePlanAtomic(planFile, plan);
-  if (!args.json) console.log('\n预检通过，安装计划已写入（apply 将在后续阶段实现）。');
-  process.exit(0);
+  try {
+    const result = await applyPlan(plan, args, { invite });
+    if (args.json) {
+      process.stdout.write(JSON.stringify({
+        ok: true, stage: 'apply', appliedAt: result.appliedAt,
+        doctor: result.doctor,
+        ...(result.created?.deployPublicKey ? { deployPublicKey: result.created.deployPublicKey } : {}),
+      }, null, 2) + '\n');
+    } else {
+      console.log(`\n安装完成：${result.appliedAt}`);
+      if (result.created?.deployPublicKey) console.log(`deploy public key:\n${result.created.deployPublicKey}`);
+    }
+    process.exit(0);
+  } catch (error) {
+    console.error(`[mmcas] ${error.message}`);
+    process.exit(1);
+  }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

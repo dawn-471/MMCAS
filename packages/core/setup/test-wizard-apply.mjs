@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, '..', '..', '..');
+const CLI = path.join(HERE, 'wizard.mjs');
+const ROOT = mkdtempSync(path.join(tmpdir(), 'mmcas-wizard-apply-'));
+let pass = 0;
+let fail = 0;
+
+function check(name, condition, extra) {
+  if (condition) {
+    pass++;
+    console.log('  PASS  ' + name + (extra ? '  [' + extra + ']' : ''));
+  } else {
+    fail++;
+    console.log('  FAIL  ' + name + (extra ? '  [' + extra + ']' : ''));
+  }
+}
+
+const BIN = path.join(ROOT, 'bin');
+mkdirSync(BIN, { recursive: true });
+writeFileSync(path.join(BIN, 'dsh.cmd'), '@echo off\r\necho 0.2.2-rc.5\r\n');
+writeFileSync(path.join(BIN, 'pnpm.cmd'), '@echo off\r\nexit /b 0\r\n');
+const ENV = {
+  ...process.env,
+  PATH: BIN + path.delimiter + process.env.PATH,
+  MMCAS_NO_SHORTCUT: '1',
+};
+
+function makeBase(name) {
+  const base = path.join(ROOT, name);
+  mkdirSync(path.join(base, 'pkg', 'core', 'setup'), { recursive: true });
+  mkdirSync(path.join(base, 'pkg', 'plugins', 'dsh-panel-mmcas'), { recursive: true });
+  mkdirSync(path.join(base, 'config'), { recursive: true });
+  writeFileSync(path.join(base, 'VERSION'), '2.0.0\n');
+  cpSync(path.join(REPO, 'packages', 'coder', 'role.md'), path.join(base, 'pkg', 'core', 'role.md'));
+  cpSync(path.join(REPO, 'packages', 'core', 'standard-preset-021.yml'), path.join(base, 'pkg', 'core', 'standard-preset-021.yml'));
+  cpSync(path.join(REPO, 'packages', 'core', 'config', 'providers.example.yaml'), path.join(base, 'config', 'providers.example.yaml'));
+  cpSync(path.join(REPO, 'packages', 'dsh-panel-mmcas', 'package.json'), path.join(base, 'pkg', 'plugins', 'dsh-panel-mmcas', 'package.json'));
+  cpSync(path.join(REPO, 'packages', 'core', 'demo', 'trial-workspace'), path.join(base, 'pkg', 'core', 'demo', 'trial-workspace'), { recursive: true });
+  cpSync(path.join(REPO, 'packages', 'core', 'write-config.mjs'), path.join(base, 'pkg', 'core', 'write-config.mjs'));
+  cpSync(path.join(REPO, 'packages', 'core', 'profile-patch.mjs'), path.join(base, 'pkg', 'core', 'profile-patch.mjs'));
+  cpSync(path.join(REPO, 'packages', 'core', 'write-role-presets.mjs'), path.join(base, 'pkg', 'core', 'write-role-presets.mjs'));
+  writeFileSync(path.join(base, 'pkg', 'core', 'register-workspace.mjs'), 'process.exit(0);\n');
+  writeFileSync(path.join(base, 'pkg', 'core', 'switch-provider.mjs'), 'process.exit(0);\n');
+  return base;
+}
+
+function writePlan(base, plan) {
+  mkdirSync(path.join(base, 'config'), { recursive: true });
+  writeFileSync(path.join(base, 'config', 'install-plan.json'), JSON.stringify(plan, null, 2) + '\n');
+}
+
+function runApply(base, plan, extraArgs = []) {
+  writePlan(base, plan);
+  return spawnSync(process.execPath, [CLI, '--apply', '--json', '--base', base,
+    '--mmcas-home', path.join(base, '..', path.basename(base) + '-home'),
+    '--dsh-home', path.join(base, '..', path.basename(base) + '-home', 'dsh-home'),
+    ...extraArgs], { encoding: 'utf8', env: ENV, timeout: 120000 });
+}
+
+console.log('\n[AP1] solo 面板试用 apply');
+{
+  const base = makeBase('solo');
+  const home = path.join(base, '..', 'solo-home');
+  const trial = path.join(home, 'trial', 'workspace');
+  const plan = {
+    schemaVersion: 1,
+    mmcasVersion: '2.0.0',
+    role: 'modeler',
+    mode: 'solo',
+    transport: null,
+    repo: null,
+    secretsDir: null,
+    needsAdmin: false,
+    trial: { workspace: trial },
+    steps: {
+      tailscale: { enabled: false }, ssh: { enabled: false }, a2a: { enabled: false },
+      relay: { enabled: false, url: '' }, sync: { enabled: false },
+    },
+    createdAt: new Date().toISOString(),
+  };
+  const result = runApply(base, plan);
+  let json = null;
+  try { json = JSON.parse(result.stdout); } catch {}
+  check('AP1 exit0', result.status === 0, (result.stderr || result.stdout || '').slice(0, 240));
+  check('AP1 JSON stage apply', json && json.stage === 'apply', JSON.stringify(json && json.stage));
+  check('AP1 trial 工作区复制', existsSync(path.join(trial, 'tasks', 'T-DEMO001.md')));
+  const team = JSON.parse(readFileSync(path.join(trial, 'team.json'), 'utf8'));
+  check('AP1 trial team legacy', team.permissions.mode === 'legacy' && !team.repo);
+  const patch = readFileSync(path.join(home, 'dsh-home', 'profiles', 'web', 'cordis.patch.yml'), 'utf8');
+  check('AP1 profile 含 mmcas-panel', /- id: mmcas-panel/.test(patch) && /workspaceDir:/.test(patch) && /autoSync: false/.test(patch) && /a2a: false/.test(patch), patch.slice(0, 300));
+  check('AP1 profile 声明插件', /@mmcas\/dsh-panel/.test(readFileSync(path.join(home, 'dsh-home', 'profiles', 'web', 'package.json'), 'utf8')));
+  check('AP1 不写 sync.config', !existsSync(path.join(base, 'config', 'sync.config.json')));
+  check('AP1 不写 providers.yaml', !existsSync(path.join(base, 'config', 'providers.yaml')));
+  check('AP1 不创建 secrets', !existsSync(path.join(home, 'secrets')));
+  check('AP1 不创建 A2A token', !existsSync(path.join(home, 'a2a-token.txt')));
+  check('AP1 生成 Trial 启动器', existsSync(path.join(base, 'MMCAS-Trial.bat')));
+  check('AP1 生成 doctor 启动器', existsSync(path.join(base, 'MMCAS-doctor.bat')));
+  check('AP1 不生成 Agent 启动器', !existsSync(path.join(base, 'MMCAS-Agent.bat')));
+  const applied = JSON.parse(readFileSync(path.join(base, 'config', 'install-plan.json'), 'utf8'));
+  check('AP1 写 appliedAt', typeof applied.appliedAt === 'string' && !Number.isNaN(Date.parse(applied.appliedAt)), applied.appliedAt);
+}
+
+console.log('\n[AP2] team apply（本地 bare repo）');
+{
+  const base = makeBase('team');
+  const home = path.join(base, '..', 'team-home');
+  const repo = path.join(ROOT, 'workspace.git');
+  spawnSync('git', ['init', '--bare', repo], { encoding: 'utf8' });
+  const apiKeyFile = path.join(ROOT, 'api-key.txt');
+  writeFileSync(apiKeyFile, 'sk-test-team\n');
+  const plan = {
+    schemaVersion: 1,
+    mmcasVersion: '2.0.0',
+    role: 'coder',
+    mode: 'team',
+    transport: 'tailscale-hybrid',
+    repo,
+    secretsDir: path.join(home, 'secrets', 'coder'),
+    needsAdmin: true,
+    trial: null,
+    steps: {
+      tailscale: { enabled: true }, ssh: { enabled: true }, a2a: { enabled: true },
+      relay: { enabled: false, url: '' }, sync: { enabled: true },
+    },
+    createdAt: new Date().toISOString(),
+  };
+  const result = runApply(base, plan, ['--generate-deploy-key', '--api-key-file', apiKeyFile]);
+  let json = null;
+  try { json = JSON.parse(result.stdout); } catch {}
+  check('AP2 exit0', result.status === 0, (result.stderr || result.stdout || '').slice(0, 400));
+  check('AP2 JSON stage apply', json && json.stage === 'apply', JSON.stringify(json && json.stage));
+  check('AP2 deploy key 生成', existsSync(path.join(home, 'secrets', 'coder', 'id_ed25519')));
+  check('AP2 provider.key 写入', existsSync(path.join(home, 'secrets', 'coder', 'provider.key'))
+    && readFileSync(path.join(home, 'secrets', 'coder', 'provider.key'), 'utf8').trim() === 'sk-test-team');
+  check('AP2 workspace-repo.txt', readFileSync(path.join(base, 'config', 'workspace-repo.txt'), 'utf8').trim() === repo);
+  check('AP2 workspace 克隆', existsSync(path.join(base, 'workspace', '.git')));
+  check('AP2 team.json 写入', existsSync(path.join(base, 'workspace', 'team.json')));
+  const team = JSON.parse(readFileSync(path.join(base, 'workspace', 'team.json'), 'utf8'));
+  check('AP2 team transport', team.transport && team.transport.profile === 'tailscale-hybrid', JSON.stringify(team.transport));
+  const profilePatch = path.join(home, 'dsh-home', 'profiles', 'web', 'cordis.patch.yml');
+  check('AP2 web profile patch', existsSync(profilePatch) && /mmcas-panel/.test(readFileSync(profilePatch, 'utf8')));
+  check('AP2 生成 Agent 启动器', existsSync(path.join(base, 'MMCAS-Agent.bat')));
+  check('AP2 生成 doctor 启动器', existsSync(path.join(base, 'MMCAS-doctor.bat')));
+  check('AP2 不生成 Trial 启动器', !existsSync(path.join(base, 'MMCAS-Trial.bat')));
+  check('AP2 安装目录无 pkg/secrets', !existsSync(path.join(base, 'pkg', 'secrets')));
+  check('AP2 doctor 0 fail', json && json.doctor && json.doctor.counts && json.doctor.counts.fail === 0, JSON.stringify(json && json.doctor && json.doctor.counts));
+  const applied = JSON.parse(readFileSync(path.join(base, 'config', 'install-plan.json'), 'utf8'));
+  check('AP2 写 appliedAt', typeof applied.appliedAt === 'string');
+}
+
+rmSync(ROOT, { recursive: true, force: true });
+console.log(`\n==== ${pass} passed, ${fail} failed ====`);
+if (fail) process.exit(1);
