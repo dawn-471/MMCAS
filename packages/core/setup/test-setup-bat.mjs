@@ -41,6 +41,23 @@ function installNode(dir) {
   try { linkSync(process.execPath, target); } catch { copyFileSync(process.execPath, target); }
 }
 
+console.log('\n[SB1] 旧包拒绝且不读写 secrets');
+{
+  const dir = path.join(ROOT, 'legacy');
+  mkdirSync(path.join(dir, 'pkg', 'secrets', 'coder'), { recursive: true });
+  copyFileSync(path.join(HERE, 'setup.bat'), path.join(dir, 'setup.bat'));
+  const key = path.join(dir, 'pkg', 'secrets', 'coder', 'id_ed25519');
+  const auth = path.join(dir, 'pkg', 'secrets', 'coder', 'authkey.txt');
+  writeFileSync(key, 'PRIVATE-KEY-CONTENT\n');
+  writeFileSync(auth, 'tskey-test-content\n');
+  const before = [sha(key), sha(auth)];
+  const result = runBat(dir, 'setup.bat');
+  const output = (result.stdout || '') + (result.stderr || '');
+  check('SB1 非零退出', result.status !== 0, String(result.status));
+  check('SB1 打印 legacy 错误', /v2\.0 does not support legacy role packages/.test(output), output.slice(0, 300));
+  check('SB1 secrets 内容不变', sha(key) === before[0] && sha(auth) === before[1]);
+}
+
 console.log('\n[SB2] v2 包走向导');
 {
   const dir = path.join(ROOT, 'v2');

@@ -9,6 +9,9 @@ if not exist "%ROOT%\logs" mkdir "%ROOT%\logs" >nul 2>&1
 if /i "%~1"=="--help" goto usage
 if /i "%~1"=="-h" goto usage
 
+:: v2.0 refuses legacy role packages before reading anything from them.
+if exist "%ROOT%\pkg\secrets" goto legacy
+
 if /i "%~1"=="--elevated" goto stage_b
 
 :: ---------- Stage A: user-level onboarding ----------
@@ -83,6 +86,10 @@ echo Usage: MMCAS-Install.bat [--role modeler^|coder^|writer] [--mode team^|solo
 echo        [--repo ^<url^>] [--invite ^<file^>] [--invite-code ^<code^>] [--api-key-file ^<file^>]
 echo        [--non-interactive] [--yes]
 exit /b 0
+
+:legacy
+echo ERROR: v2.0 does not support legacy role packages. Download MMCAS-^<version^>-universal.zip and run MMCAS-Install.bat.>&2
+exit /b 1
 
 :fail_node
 echo [%DATE% %TIME%] bundled Node missing or failed to extract>>"%LOG%"
