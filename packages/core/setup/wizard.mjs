@@ -714,7 +714,8 @@ async function main() {
   }
 
   const checked = await preflight(args);
-  const deferJson = args.json && (args.planOnly || args.apply);
+  // A normal run applies the plan, so --json must emit exactly one document.
+  const deferJson = args.json;
   if (args.json && !deferJson) {
     process.stdout.write(JSON.stringify({
       ok: checked.ok,
@@ -767,6 +768,12 @@ async function main() {
   const plan = buildPlan(args, { invite });
   if (args.planOnly) {
     writePlanAtomic(planFile, plan);
+    // setup.bat may elevate after plan-only; persist user-level credentials now
+    // so the elevated --apply pass never needs the invite code on its command line.
+    if (plan.mode === 'team') {
+      if (invite) writeInviteSecrets(invite, plan.secretsDir, { overwrite: false });
+      if (args.apiKey) writeSecretIfChanged(args.mmcasHome, plan.role, 'providerKey', String(args.apiKey).trim() + '\n');
+    }
     if (args.json) {
       process.stdout.write(JSON.stringify({ ok: true, stage: 'plan', planPath: planFile, plan }, null, 2) + '\n');
     } else {
