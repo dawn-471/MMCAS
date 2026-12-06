@@ -4,3 +4,4 @@ d7aba7d739a1a2d4ca0f9f557675b11a3c2c61da:ROADMAP.md:generic-api-key:124
 1689d43262138653e3355fc89d3a033216ba2dc9:ROADMAP.md:generic-api-key:102
 48aebac057ec69587d8847b878eb05b975f44a92:scripts/camofox-check.sh:generic-api-key:4
 48aebac057ec69587d8847b878eb05b975f44a92:scripts/check-client-inject.sh:generic-api-key:5
+c9bb4535fcc4f2f317dcec49ab42053cabfae454:packages/core/secrets/store.mjs:generic-api-key:21

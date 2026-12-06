@@ -18,11 +18,11 @@ const NAME_RE = /^[^\\/:*?"<>|]+$/;
 /** Logical secret names -> on-disk names used by legacy tooling. */
 export const SECRET_FILE_NAMES = {
   deployKey: 'id_ed25519',
-  deployKeyPub: 'id_ed25519.pub',
+  deployPublic: 'id_ed25519.pub',
   authKey: 'authkey.txt',
   apiKey: 'apikey.txt',
   remoteKey: 'remote-key',
-  remoteKeyPub: 'remote-key.pub',
+  remotePublic: 'remote-key.pub',
   providerKey: 'provider.key',
   a2aToken: 'a2a-token.txt',
 };

@@ -1,0 +1,14 @@
+title = "MMCAS gitleaks config"
+
+[extend]
+useDefault = true
+
+# Generated build artifacts: hashes and vendor binaries are not credentials.
+[allowlist]
+description = "MMCAS generated package artifacts"
+paths = [
+  '''build-manifest\.json$''',
+  '''(^|/)pkg/[^/]+\.(msi|zip|exe)$''',
+  '''(^|/)vendor/''',
+]
+
