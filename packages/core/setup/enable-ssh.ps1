@@ -13,7 +13,7 @@ if (-not $svc) {
     if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
     $tmp = "$env:ProgramFiles\ssh-inst-tmp"
     if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
-    Expand-Archive -Path "$PSScriptRoot\..\..\pkg\openssh.zip" -DestinationPath $tmp -Force
+    Expand-Archive -Path "$PSScriptRoot\..\..\openssh.zip" -DestinationPath $tmp -Force
     Move-Item "$tmp\OpenSSH-Win64" $dst -Force
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     & "$dst\install-sshd.ps1" | Out-Null
@@ -22,8 +22,17 @@ if (-not $svc) {
 # 1. 固定 sshd_config（含 Match Group administrators -> administrators_authorized_keys）
 New-Item -ItemType Directory -Force "$env:ProgramData\ssh" | Out-Null
 Copy-Item -Force "$PSScriptRoot\sshd_config.template" "$env:ProgramData\ssh\sshd_config"
-# 2. Master 公钥幂等注入
-$kp = (Get-Content -Raw -ErrorAction SilentlyContinue "$PSScriptRoot\..\secrets\master.pub").Trim()
+# 2. Master 公钥幂等注入（v2.0：公钥放运行时 secrets，不随安装包）
+$masterCandidates = @(
+  "$env:LOCALAPPDATA\mmcas\secrets\master.pub",
+  "$env:LOCALAPPDATA\mmcas\master.pub",
+  "$PSScriptRoot\..\secrets\master.pub",
+  "$PSScriptRoot\..\..\pkg\secrets\master.pub"
+)
+$kp = ''
+foreach ($candidate in $masterCandidates) {
+  if (Test-Path $candidate) { $kp = (Get-Content -Raw $candidate).Trim(); break }
+}
 if ($kp) {
   $authFile = "$env:ProgramData\ssh\administrators_authorized_keys"
   if (-not (Test-Path $authFile) -or -not (Get-Content $authFile -Raw -ErrorAction SilentlyContinue).Contains($kp)) {
@@ -36,8 +45,17 @@ if ($kp) {
   Write-Output '  WARN: 包内无 master.pub，Master 无法 SSH 控制'
 }
 # 2a. 每角色远程控制公钥（remote-pubkeys.json；公钥无敏感）
-$rp = "$PSScriptRoot\..\secrets\remote-pubkeys.json"
-if (Test-Path $rp) {
+$remoteCandidates = @(
+  "$env:LOCALAPPDATA\mmcas\secrets\remote-pubkeys.json",
+  "$env:LOCALAPPDATA\mmcas\remote-pubkeys.json",
+  "$PSScriptRoot\..\secrets\remote-pubkeys.json",
+  "$PSScriptRoot\..\..\pkg\secrets\remote-pubkeys.json"
+)
+$rp = ''
+foreach ($candidate in $remoteCandidates) {
+  if (Test-Path $candidate) { $rp = $candidate; break }
+}
+if ($rp) {
   try {
     $map = Get-Content $rp -Raw | ConvertFrom-Json
     $authFile = "$env:ProgramData\ssh\administrators_authorized_keys"
