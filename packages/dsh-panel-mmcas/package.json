@@ -1,6 +1,6 @@
 {
   "name": "@mmcas/dsh-panel",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "description": "MMCAS command center panel for dsh web (task kanban, artifacts, devices, memory)",
   "type": "module",
   "main": "lib/index.js",
