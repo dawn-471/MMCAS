@@ -26,9 +26,24 @@ function arg(name) {
 const ROLE = arg('role') || 'coder';
 const BASE = arg('base') || process.cwd();
 const DSH_HOME = arg('dsh-home') || path.join(os.homedir(), '.dsh');
+const MMCAS_HOME = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
+const SECRETS_DIR = path.resolve(arg('secrets-dir') || path.join(MMCAS_HOME, 'secrets', ROLE));
+const REPO_ARG = arg('repo');
+
+// v2.0: role-custom packages embedded credentials in pkg/secrets. Refuse them
+// instead of silently importing stale keys.
+if (existsSync(path.join(BASE, 'pkg', 'secrets'))) {
+  console.error('[mmcas] 检测到旧包布局 pkg/secrets：v2.0 不再支持旧角色定制包，请使用 MMCAS-<version>-universal.zip 重新安装');
+  process.exit(2);
+}
+console.log(`[mmcas] 运行时密钥目录: ${SECRETS_DIR}`);
 
 const cfgDir = path.join(BASE, 'config');
 mkdirSync(cfgDir, { recursive: true });
+if (REPO_ARG) {
+  writeFileSync(path.join(cfgDir, 'workspace-repo.txt'), String(REPO_ARG).trim() + '\n');
+  console.log('[mmcas] 已写入 config/workspace-repo.txt');
+}
 
 // 1. sync.config.json
 const syncCfg = {
@@ -45,18 +60,10 @@ const syncCfg = {
 };
 writeFileSync(path.join(cfgDir, 'sync.config.json'), JSON.stringify(syncCfg, null, 2));
 
-// 2. providers.yaml（从 example 拷；有预配 key 则填入 deepseek 段）
+// 2. providers.yaml（只从 example 拷占位符；真实 key 走运行时 credentials，不落配置文件）
 const example = path.join(cfgDir, 'providers.example.yaml');
 const target = path.join(cfgDir, 'providers.yaml');
 if (!existsSync(target)) copyFileSync(example, target);
-const akFile = path.join(BASE, 'pkg', 'secrets', 'apikey.txt');
-if (existsSync(akFile)) {
-  const key = readFileSync(akFile, 'utf8').trim();
-  let y = readFileSync(target, 'utf8');
-  y = y.replace('api_key: sk-your-key-here', `api_key: ${key}`);
-  writeFileSync(target, y);
-  console.log('[mmcas] 已写入预配 API key');
-}
 
 // 3. dsh profile patch 生成（dsh 0.2.1 适配版）
 //    - 0.2.1 的 agent 平面仍由 agent preset 提供；官方 standard 已加入 time-context /
@@ -88,7 +95,6 @@ const panelScalars = {
   // uses the same-origin /mmcas route, so remove the stale key on upgrade.
   port: undefined,
 };
-const MMCAS_HOME = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
 const IS_MMCAS_HOME = path.resolve(DSH_HOME).toLowerCase().startsWith(path.resolve(MMCAS_HOME).toLowerCase());
 const repairedLinks = repairBrokenLinks(path.join(DSH_HOME, 'profiles'));
 if (repairedLinks.length) console.log(`[mmcas] 已清理 ${repairedLinks.length} 个失效的 profile 包链接`);
