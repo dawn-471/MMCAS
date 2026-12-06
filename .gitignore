@@ -18,6 +18,9 @@ sync.config.json
 workspace/
 secrets/
 **/secrets/
+# v2.0 源码模块名就叫 secrets（存放运行时密钥库代码，不含真实凭据）
+!packages/core/secrets/
+!packages/core/secrets/*.mjs
 pkg/
 a2a-token.txt
 a2a-tokens.json
