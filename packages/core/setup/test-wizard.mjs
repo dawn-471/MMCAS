@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from './wizard.mjs';
+import { parseArgs, preflight } from './wizard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, 'wizard.mjs');
@@ -59,6 +59,63 @@ console.log('\n[WZ3] 非法 role / mode');
   check('WZ3 非法 role exit2', badRole.status === 2, String(badRole.status));
   const badMode = run(['--role', 'coder', '--mode', 'nope', '--non-interactive', '--plan-only', '--base', ROOT, '--mmcas-home', path.join(ROOT, 'home')]);
   check('WZ3 非法 mode exit2', badMode.status === 2, String(badMode.status));
+}
+
+console.log('\n[WZ4] 预检：假 dsh 通过');
+{
+  const bin = path.join(ROOT, 'bin-ok');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(path.join(bin, 'dsh.cmd'), '@echo off\r\necho 0.2.2-rc.5\r\n');
+  const env = {
+    ...process.env,
+    PATH: bin + path.delimiter + process.env.PATH,
+    LOCALAPPDATA: path.join(ROOT, 'empty-local'),
+    MMCAS_DSH_HOME: path.join(ROOT, 'dsh'),
+  };
+  const result = await preflight({
+    base: ROOT,
+    mmcasHome: path.join(ROOT, 'home'),
+    dshHome: path.join(ROOT, 'dsh'),
+    role: 'coder',
+    mode: 'solo',
+    nonInteractive: true,
+  }, { env });
+  check('WZ4 ok', result.ok === true, JSON.stringify(result.counts));
+  check('WZ4 dsh-cli ok', result.results.some((item) => item.id === 'dsh-cli' && item.level === 'ok'), JSON.stringify(result.results));
+  const cli = run(['--role', 'coder', '--mode', 'solo', '--non-interactive', '--json', '--base', ROOT,
+    '--mmcas-home', path.join(ROOT, 'home'), '--dsh-home', path.join(ROOT, 'dsh')], env);
+  let json = null;
+  try { json = JSON.parse(cli.stdout); } catch {}
+  check('WZ4 CLI --json 预检', cli.status === 0 && json && json.stage === 'preflight' && json.ok === true, (cli.stderr || cli.stdout || '').slice(0, 200));
+}
+
+console.log('\n[WZ5] 预检：缺 dsh 需要用户操作');
+{
+  const emptyBin = path.join(ROOT, 'bin-empty');
+  mkdirSync(emptyBin, { recursive: true });
+  const env = {
+    PATH: emptyBin,
+    ComSpec: process.env.ComSpec,
+    SYSTEMROOT: process.env.SYSTEMROOT,
+    LOCALAPPDATA: path.join(ROOT, 'empty-local-2'),
+    ProgramFiles: path.join(ROOT, 'empty-pf'),
+    'ProgramFiles(x86)': path.join(ROOT, 'empty-pf86'),
+    MMCAS_DSH_HOME: path.join(ROOT, 'dsh-missing'),
+  };
+  const result = await preflight({
+    base: ROOT,
+    mmcasHome: path.join(ROOT, 'home'),
+    dshHome: path.join(ROOT, 'dsh-missing'),
+    role: 'coder',
+    mode: 'solo',
+    nonInteractive: true,
+  }, { env });
+  check('WZ5 needsUserAction', result.ok === false && result.needsUserAction === true, JSON.stringify(result.counts));
+  check('WZ5 给出 fix', result.results.some((item) => item.level === 'fail' && typeof item.fix === 'string' && item.fix.length > 0), JSON.stringify(result.results));
+  const cli = run(['--role', 'coder', '--mode', 'solo', '--non-interactive', '--base', ROOT,
+    '--mmcas-home', path.join(ROOT, 'home'), '--dsh-home', path.join(ROOT, 'dsh-missing')], env);
+  check('WZ5 CLI exit1', cli.status === 1, String(cli.status));
+  check('WZ5 CLI 打印 FAIL', /\[FAIL\]/.test((cli.stdout || '') + (cli.stderr || '')), (cli.stdout || cli.stderr || '').slice(0, 200));
 }
 
 rmSync(ROOT, { recursive: true, force: true });

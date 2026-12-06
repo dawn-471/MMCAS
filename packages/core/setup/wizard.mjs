@@ -12,6 +12,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { runChecks } from './doctor-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -92,6 +93,32 @@ export function validateBasic(args) {
   if (!MODES.includes(args.mode)) throw new Error(`非法 --mode（${MODES.join('|')}）`);
 }
 
+function printResults(results) {
+  for (const item of results) {
+    const tag = item.level === 'ok' ? 'OK  ' : item.level === 'warn' ? 'WARN' : 'FAIL';
+    console.log(`[${tag}] ${item.id}: ${item.message}`);
+    if (item.fix) console.log(`       fix: ${item.fix}`);
+  }
+}
+
+export async function preflight(args, options = {}) {
+  const env = options.env || process.env;
+  const result = await runChecks({
+    root: args.base,
+    dshHome: args.dshHome,
+    mmcasHome: args.mmcasHome,
+    dshOnly: true,
+    platform: options.platform || process.platform,
+    env,
+  });
+  return {
+    ok: result.counts.fail === 0,
+    needsUserAction: result.counts.fail > 0,
+    counts: result.counts,
+    results: result.results,
+  };
+}
+
 function usage() {
   return [
     '用法: node wizard.mjs --base <install-root> --role modeler|coder|writer --mode team|solo [options]',
@@ -124,8 +151,23 @@ async function main() {
     process.exit(2);
   }
 
-  // Later phases extend this pipeline: preflight -> onboarding -> plan -> apply.
-  console.log('[mmcas] 参数解析完成');
+  const checked = await preflight(args);
+  if (args.json) {
+    process.stdout.write(JSON.stringify({
+      ok: checked.ok,
+      stage: 'preflight',
+      counts: checked.counts,
+      results: checked.results,
+    }, null, 2) + '\n');
+  } else {
+    printResults(checked.results);
+  }
+  if (!checked.ok) {
+    if (!args.json) console.error('\n预检未通过：请按上面的 fix 处理后重试。');
+    process.exit(1);
+  }
+  // Later phases extend this pipeline: onboarding -> plan -> apply.
+  if (!args.json) console.log('\n预检通过。');
   process.exit(0);
 }
 
