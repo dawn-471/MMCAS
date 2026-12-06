@@ -118,6 +118,32 @@ console.log('\n[WZ5] 预检：缺 dsh 需要用户操作');
   check('WZ5 CLI 打印 FAIL', /\[FAIL\]/.test((cli.stdout || '') + (cli.stderr || '')), (cli.stdout || cli.stderr || '').slice(0, 200));
 }
 
+console.log('\n[WZ6] 角色/模式/传输选择');
+{
+  const bin = path.join(ROOT, 'bin-ok');
+  const env = {
+    ...process.env,
+    PATH: bin + path.delimiter + process.env.PATH,
+    LOCALAPPDATA: path.join(ROOT, 'empty-local'),
+    MMCAS_DSH_HOME: path.join(ROOT, 'dsh'),
+  };
+  const baseArgs = ['--role', 'coder', '--non-interactive', '--json', '--base', ROOT,
+    '--mmcas-home', path.join(ROOT, 'home'), '--dsh-home', path.join(ROOT, 'dsh')];
+  const solo = run(['--mode', 'solo', ...baseArgs], env);
+  check('WZ6 solo 无 transport 通过', solo.status === 0, (solo.stderr || solo.stdout || '').slice(0, 160));
+  const soloTransport = run(['--mode', 'solo', '--transport', 'github-only', ...baseArgs], env);
+  check('WZ6 solo+transport exit2', soloTransport.status === 2, String(soloTransport.status));
+  check('WZ6 solo+transport 提示', /solo.*transport|transport.*solo/i.test((soloTransport.stderr || '') + (soloTransport.stdout || '')), (soloTransport.stderr || '').slice(0, 160));
+  const teamMissing = run(['--mode', 'team', ...baseArgs], env);
+  check('WZ6 team 缺 transport exit2', teamMissing.status === 2, String(teamMissing.status));
+  const relayMissing = run(['--mode', 'team', '--transport', 'relay-hybrid', ...baseArgs], env);
+  check('WZ6 relay-hybrid 缺 URL exit2', relayMissing.status === 2, String(relayMissing.status));
+  const relayOk = run(['--mode', 'team', '--transport', 'relay-hybrid', '--relay-url', 'ssh://relay.local', ...baseArgs], env);
+  check('WZ6 relay-hybrid 带 URL 通过', relayOk.status === 0, (relayOk.stderr || relayOk.stdout || '').slice(0, 160));
+  const github = run(['--mode', 'team', '--transport', 'github-only', '--repo', 'git@example.com:team/ws.git', ...baseArgs], env);
+  check('WZ6 github-only 通过', github.status === 0, (github.stderr || github.stdout || '').slice(0, 160));
+}
+
 rmSync(ROOT, { recursive: true, force: true });
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 if (fail) process.exit(1);

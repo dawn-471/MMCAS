@@ -11,8 +11,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from './doctor-lib.mjs';
+import { validateTransport } from '../team/transport.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -101,6 +103,39 @@ function printResults(results) {
   }
 }
 
+async function ask(question) {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try { return (await rl.question(question)).trim(); } finally { rl.close(); }
+}
+
+export async function resolveTransport(args) {
+  if (args.mode === 'solo') {
+    if (args.transport) throw new Error('solo 模式不接受 --transport（面板试用不启用任何协作传输）');
+    return { transport: null, team: null };
+  }
+  let transport = args.transport;
+  if (!transport) {
+    if (args.nonInteractive) throw new Error(`team 模式必须指定 --transport（${TRANSPORTS.join('|')}）`);
+    console.log(`传输方案：${TRANSPORTS.join(' / ')}`);
+    transport = (await ask('选择传输方案 [github-only]: ')) || 'github-only';
+  }
+  if (!TRANSPORTS.includes(transport)) throw new Error(`非法 --transport（${TRANSPORTS.join('|')}）`);
+  let relayUrl = args.relayUrl || '';
+  let relayHost = args.relayHost || '';
+  if (transport.startsWith('relay') && !relayUrl && !relayHost) {
+    if (args.nonInteractive) throw new Error('relay 方案需要 --relay-url 或 --relay-host');
+    relayUrl = await ask('Relay URL（ssh://host/path 或 https://host）: ');
+  }
+  const team = {
+    repo: args.repo || '',
+    tailscale: { enabled: transport !== 'github-only' },
+    transport: { profile: transport, relay: { enabled: transport.includes('relay'), url: relayUrl, host: relayHost } },
+  };
+  const validation = validateTransport(team, { strict: false });
+  if (!validation.ok) throw new Error(`传输方案依赖不完整：${validation.errors.join('；')}`);
+  return { transport, team };
+}
+
 export async function preflight(args, options = {}) {
   const env = options.env || process.env;
   const result = await runChecks({
@@ -144,18 +179,27 @@ async function main() {
     console.log(usage());
     process.exit(0);
   }
+  if (!args.role && !args.nonInteractive) {
+    console.log(`本机角色：${ROLES.join(' / ')}`);
+    args.role = await ask('选择本机角色: ');
+  }
+  let transportInfo;
   try {
     validateBasic(args);
+    transportInfo = await resolveTransport(args);
   } catch (error) {
     console.error(`[mmcas] ${error.message}`);
     process.exit(2);
   }
+  args.transport = transportInfo.transport;
+  args.transportTeam = transportInfo.team;
 
   const checked = await preflight(args);
   if (args.json) {
     process.stdout.write(JSON.stringify({
       ok: checked.ok,
       stage: 'preflight',
+      transport: args.transport,
       counts: checked.counts,
       results: checked.results,
     }, null, 2) + '\n');
