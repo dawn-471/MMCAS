@@ -344,6 +344,124 @@ export async function runChecks(options = {}) {
   return { root, dshHome, mmcasHome, mode, counts, results };
 }
 
+function fillMissing(target, defaults) {
+  let changed = false;
+  for (const [key, value] of Object.entries(defaults)) {
+    if (!Object.prototype.hasOwnProperty.call(target, key)) {
+      target[key] = value;
+      changed = true;
+      continue;
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)
+      && target[key] && typeof target[key] === 'object' && !Array.isArray(target[key])) {
+      if (fillMissing(target[key], value)) changed = true;
+    }
+  }
+  return changed;
+}
+
+function writeJsonAtomic(file, value) {
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(value, null, 2) + '\n');
+    renameSync(temp, file);
+  } catch (error) {
+    try { rmSync(temp, { force: true }); } catch {}
+    throw error;
+  }
+}
+
+/**
+ * Safe, idempotent repairs for `doctor --fix`.
+ *
+ * Whitelist only: create missing runtime directories, remove broken profile
+ * package links, drop a stale mmcas-panel port, copy providers.example.yaml
+ * when providers.yaml is absent, and fill missing install-plan fields.
+ * Never deletes workspace content, changes git remotes, overwrites user
+ * configuration, or revokes credentials.
+ */
+export function applySafeFixes(options = {}) {
+  const env = options.env || process.env;
+  const root = path.resolve(options.root || DEFAULT_ROOT);
+  const mmcasHome = resolveMmcasHome(options, env);
+  const dshHome = resolveDshHome(options, env, mmcasHome);
+  const planFile = path.join(root, 'config', 'install-plan.json');
+  const plan = readJson(planFile) || {};
+  const mode = options.mode === 'solo' || options.mode === 'team' ? options.mode : (plan.mode || readPlanMode(root) || 'team');
+  const role = options.role || plan.role || '';
+  const fixes = [];
+
+  const ensureDir = (dir, action = 'create-dir') => {
+    if (existsSync(dir)) return;
+    mkdirSync(dir, { recursive: true });
+    fixes.push({ action, target: dir });
+  };
+
+  ensureDir(path.join(mmcasHome, 'logs'));
+  if (mode !== 'solo') {
+    if (role) ensureDir(path.join(mmcasHome, 'secrets', role));
+    ensureDir(path.join(mmcasHome, 'experts'));
+  }
+
+  const profilesDir = path.join(dshHome, 'profiles');
+  let profiles = [];
+  try { profiles = readdirSync(profilesDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name); } catch {}
+  for (const profile of profiles) {
+    const profileDir = path.join(profilesDir, profile);
+    let removed = [];
+    try { removed = repairBrokenLinks(profileDir); } catch {}
+    for (const file of removed) fixes.push({ action: 'remove-broken-link', target: file });
+
+    const patchFile = path.join(profileDir, 'cordis.patch.yml');
+    if (!existsSync(patchFile)) continue;
+    const text = readFileSync(patchFile, 'utf8');
+    const cleaned = text.split('\n').filter((line) => !/^\s{4}port:\s*\d+\s*$/.test(line)).join('\n');
+    if (cleaned !== text) {
+      writeFileSync(patchFile, cleaned);
+      fixes.push({ action: 'remove-stale-port', target: patchFile });
+    }
+  }
+
+  const providers = path.join(root, 'config', 'providers.yaml');
+  const example = path.join(root, 'config', 'providers.example.yaml');
+  if (!existsSync(providers) && existsSync(example)) {
+    copyFileSync(example, providers);
+    fixes.push({ action: 'copy-providers-example', target: providers });
+  }
+
+  if (existsSync(planFile)) {
+    let version = '2.0.0';
+    try { version = readFileSync(path.join(root, 'VERSION'), 'utf8').trim() || version; } catch {}
+    const safeRole = role || 'coder';
+    const defaults = {
+      schemaVersion: 1,
+      mmcasVersion: version,
+      role: safeRole,
+      mode,
+      transport: mode === 'solo' ? null : 'github-only',
+      repo: null,
+      secretsDir: mode === 'solo' ? null : path.join(mmcasHome, 'secrets', safeRole),
+      needsAdmin: false,
+      trial: mode === 'solo' ? { workspace: path.join(mmcasHome, 'trial', 'workspace') } : null,
+      steps: {
+        tailscale: { enabled: false },
+        ssh: { enabled: false },
+        a2a: { enabled: mode !== 'solo' },
+        relay: { enabled: false, url: '' },
+        sync: { enabled: mode !== 'solo' },
+      },
+      createdAt: new Date().toISOString(),
+    };
+    const next = JSON.parse(JSON.stringify(plan));
+    if (fillMissing(next, defaults)) {
+      writeJsonAtomic(planFile, next);
+      fixes.push({ action: 'fill-install-plan', target: planFile });
+    }
+  }
+
+  return { ok: true, root, mmcasHome, dshHome, mode, role, fixes };
+}
+
 export function countLevels(results) {
   const counts = { ok: 0, warn: 0, fail: 0 };
   for (const item of results) {
