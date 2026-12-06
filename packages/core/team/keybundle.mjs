@@ -10,14 +10,15 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'n
 import { randomBytes, randomUUID, scryptSync, createCipheriv, createDecipheriv } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SECRET_FILE_NAMES } from '../secrets/store.mjs';
 
 export const KEY_BUNDLE_VERSION = 1;
 export const KEY_BUNDLE_FILES = {
-  deployKey: 'id_ed25519',
-  authKey: 'authkey.txt',
-  apiKey: 'apikey.txt',
-  remoteKey: 'remote-key',
-  a2aToken: 'a2a-token.txt',
+  deployKey: SECRET_FILE_NAMES.deployKey,
+  authKey: SECRET_FILE_NAMES.authKey,
+  apiKey: SECRET_FILE_NAMES.apiKey,
+  remoteKey: SECRET_FILE_NAMES.remoteKey,
+  a2aToken: SECRET_FILE_NAMES.a2aToken,
 };
 
 const ROLES = ['modeler', 'coder', 'writer'];

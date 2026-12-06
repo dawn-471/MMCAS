@@ -63,6 +63,25 @@ console.log('\n[SS3] 权限');
   }
 }
 
+console.log('\n[SS5] 密钥文件命名兼容层');
+{
+  const mapping = {
+    deployKey: 'id_ed25519',
+    authKey: 'authkey.txt',
+    apiKey: 'apikey.txt',
+    remoteKey: 'remote-key',
+    providerKey: 'provider.key',
+    a2aToken: 'a2a-token.txt',
+  };
+  const roleDir = roleSecretsDir(HOME, 'writer');
+  for (const [logical, filename] of Object.entries(mapping)) {
+    writeSecret(HOME, 'writer', logical, `${logical}-value`);
+    check(`SS5 ${logical} -> ${filename}`, existsSync(path.join(roleDir, filename)) && !existsSync(path.join(roleDir, logical)), filename);
+    check(`SS5 ${logical} 可读`, readSecret(HOME, 'writer', logical) === `${logical}-value`);
+    check(`SS5 ${logical} hasSecret`, hasSecret(HOME, 'writer', logical) === true);
+  }
+}
+
 console.log('\n[SS4] 脱敏');
 {
   const original = 'sk-abcdef0123456789abcdef0123456789';

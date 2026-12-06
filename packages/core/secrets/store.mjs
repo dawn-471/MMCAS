@@ -15,6 +15,22 @@ import path from 'node:path';
 const ROLE_RE = /^[a-z][a-z0-9_-]{0,31}$/i;
 const NAME_RE = /^[^\\/:*?"<>|]+$/;
 
+/** Logical secret names -> on-disk names used by legacy tooling. */
+export const SECRET_FILE_NAMES = {
+  deployKey: 'id_ed25519',
+  deployKeyPub: 'id_ed25519.pub',
+  authKey: 'authkey.txt',
+  apiKey: 'apikey.txt',
+  remoteKey: 'remote-key',
+  remoteKeyPub: 'remote-key.pub',
+  providerKey: 'provider.key',
+  a2aToken: 'a2a-token.txt',
+};
+
+function fileNameFor(name) {
+  return SECRET_FILE_NAMES[name] || name;
+}
+
 export function defaultMmcasHome() {
   if (process.env.MMCAS_HOME) return path.resolve(process.env.MMCAS_HOME);
   if (process.platform === 'win32') {
@@ -80,8 +96,8 @@ export function ensureRoleSecretsDir(mmcasHome, role) {
 export function writeSecret(mmcasHome, role, name, value) {
   assertName(name);
   const dir = ensureRoleSecretsDir(mmcasHome, role);
-  const file = path.join(dir, name);
-  const temp = path.join(dir, `.${name}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  const file = path.join(dir, fileNameFor(name));
+  const temp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     writeFileSync(temp, String(value ?? ''), { mode: 0o600 });
@@ -97,7 +113,7 @@ export function writeSecret(mmcasHome, role, name, value) {
 
 export function readSecret(mmcasHome, role, name) {
   assertName(name);
-  const file = path.join(roleSecretsDir(mmcasHome, role), name);
+  const file = path.join(roleSecretsDir(mmcasHome, role), fileNameFor(name));
   try {
     if (!existsSync(file) || !statSync(file).isFile()) return null;
     return readFileSync(file, 'utf8');
