@@ -1,13 +1,13 @@
 # Roadmap
 
 > 本文件与 GitHub 的 [Milestones](https://github.com/dawn-471/MMCAS/milestones) / Issues 同步维护。
-> 当前版本：**v1.6.0（2026-11-05 / tag `v1.6.0`）**，汇总 v1.4 向量记忆检索、v1.5 A2A 直连 / WebTTY、v1.6 Guide / Reviewer 专家双角色；本地回归全绿，实机 Tailnet 演练与专家模型费用标定待完成。下一阶段：**v1.7**
+> 当前版本：**v1.8.1（2026-12-06 / tag `v1.8.1`）**；汇总 v1.7 角色平权、v1.8 产品化与 v1.8.1 缺口收口（见 `CHANGELOG.md` 与 `docs/v1.8.1-gap-closure-plan.md`）。本地回归全绿；实机 Tailnet / relay / 角色切换 / 专家真实调用待完成；专家费用标定不再作为验收项。
 
 ## v1.3 · dsh 0.2.1 适配（已发布，2026-10-29 / tag `v1.3.0`）
 
-- [x] **CLI + 桌面端统一适配 dsh 0.2.1-rc.3**：profile / preset / 会话注入链路回归
-- [x] **profile 合并式配置**：`write-config` / `switch-provider` / `install-bridge` 按条合并 `cordis.patch.yml`，保留 dsh 设置、已装插件与自定义 panel 端口
-- [x] **桌面端接入**：`MMCAS-Desktop` 启动器、独立 `DSH_HOME`、`profiles/desktop` 自动生成、面板固定 19398
+- [x] **CLI + 桌面端统一适配官方 dsh**：兼容范围 `>=0.2.1-rc.3 <0.3.0`；profile / preset / 会话注入链路回归
+- [x] **profile 合并式配置**：`write-config` / `switch-provider` / `install-bridge` 按条合并 `cordis.patch.yml`，保留 dsh 设置、已装插件与已有 panel 配置
+- [x] **桌面端接入**：`MMCAS-Desktop` 启动器、独立 `DSH_HOME`、`profiles/desktop` 自动生成、面板走同源 `/mmcas`（无独立端口）
 - [x] **standard preset 0.2.1 同步**：加入 `time-context` / `tool-schedule`，移除 `backgroundMode` / `tool-ralph` / 旧 subagent 行
 - [x] **Reviewer 配置迁移**：审阅室改用 MMCAS 自有 `reviewer.json`；旧 `settings.yaml` / `.imported` 只读兼容
 - [x] **稳定性修复**：冷会话 `prompt` signal、目标会话活跃度、审计报告唯一文件名、credentials `refs` 安全写入、New Session 本地化匹配
@@ -33,7 +33,7 @@
 ### M0 · 设计冻结（约 1 周）
 
 - [x] **A2A 协议 v1**：envelope `{v, id, from, to, kind, urgency, scope, body, at, replyTo, ttl}`；类型 `ping / query / reply / task-handoff / stop / error / ruling / info`；幂等键、TTL、错误码、消息大小上限（64KB）、非法 from/to/kind 校验
-- [x] **传输选型**：Tailscale 100.x 直连 + HTTP（WS 留作后续）；端口默认 19400（与 web 面板 3210 / 桌面面板 19398 分离）；peer 发现（Tailscale status / 配置覆盖）
+- [x] **传输选型**：Tailscale 100.x 直连 + HTTP（WS 留作后续）；A2A 端口默认 19400（与同源 `/mmcas` 面板分离）；peer 发现（Tailscale status / 配置覆盖）
 - [x] **鉴权边界**：Tailscale ACL + 应用层每角色 token 双保险；拒绝未知 peer/错误 from；日志不打印 token；轮换/吊销入口列入 M2
 - [x] **降级契约**：A2A 超时/离线/投递失败 ⇒ 自动回落 `notices/` 文件通道（沿用现有语义、去重与回执）
 - [x] **入口草图**：`a2a.mjs` CLI（send/ping/status/peers/config）+ 面板总控 A2A 状态与发送；测试矩阵与验收清单
@@ -84,7 +84,7 @@
 - Windows PTY 需原生依赖；失败则降级为半交互 WebTTY，不阻塞主线
 - Tailscale ACL / 端口策略需部署者配合：需放行 Slave→Master TCP 19400（仅 A2A 消息，非远程控制）；零注册原则不变
 - 消息风暴/重放：幂等键 + TTL + 速率限制 + 每角色 token；token 轮换/吊销入口列入 M2
-- 桌面端：A2A 运行在面板宿主内，使用同一 token 文件与 19400 端口，与面板数据端 19398 分离
+- 桌面端：A2A 运行在面板宿主内，使用同一 token 文件与 19400 端口；面板走 DSH 同源 `/mmcas`，无独立 UI 端口
 - **不在 v1.5 范围**：跨 tailnet 联邦、公网中继、完整 RBAC、独立中心服务
 
 ## v1.6 · 专家双角色 Guide / Reviewer（核心已落地，2026-11-04）
@@ -100,7 +100,82 @@
 - [x] **测试**：Guide 9 项（配置/dry-run/全链/维度校验）+ 面板 Guide 全链 7 项；Reviewer 16 项回归通过
 - [x] **工作项持久化**：`experts-state.json` 记录 Guide/Reviewer 任务；面板显示最近历史；重启把 running 标记 interrupted；8 项测试
 - [x] **Guide→任务卡联动**：指导完成后可一键「转候选任务卡」（todo，需 Master 确认/复核，不自动执行）
-- [ ] **实机专家调用**：三端网络/桥/专家模型费用标定
+- [ ] **实机专家调用**：三端网络/桥/专家模型调用（不做费用标定）
+
+## v1.7 · 角色平权与 superagent 对齐（设计 v0.2 / M0 已落地）
+
+> 设计：`docs/v1.7-superagent-alignment.md`；实施状态/任务清单：`docs/v1.7-implementation-plan.md`；专家 profile spike：`docs/v1.7-expert-profile-spike.md`。
+
+### M0 · 平权基础（已落地，2026-11-14）
+
+- [x] **team.json 与 team CLI**：repo / Tailscale / captain / deputy / permissions / experts；`init|show|validate`；缺失=legacy，非法=拒绝写操作
+- [x] **taskcard v5**：`--as`、角色前缀卡号 `T-M/T-C/T-W`（旧 `T-001` 兼容）、`createdBy`、owner/captain 权限、任意角色回程卡
+- [x] **面板**：读取 team.json，`/api/state` 暴露 `team/capabilities/teamValid/teamError`；建卡/回程卡/状态/owner 变更/终端/token/notices/Guide 接入能力位
+- [x] **前端**：按钮按 capabilities 显示；Board 支持 owner/captain 操作；Guide/Terminal 文案去 Master 化
+- [x] **文档**：`specs/task-card.md` v5、三份 role.md、README/README.en、design §20
+- [x] **测试**：team 35 + taskcard legacy 30 + taskcard v5 21 + team panel 18；poller/A2A/Guide/终端/记忆回归全绿
+- [x] **赛前向导**：写入 team.json（repo/Tailscale/captain/deputy/专家宿主/模式）；面板表单 + `/api/team`，非法配置可修复，captain 变更需确认
+- [x] **远程控制**：每角色 SSH key 生成/install/打包/setup 注入；target 请求/批准/拒绝 + 15 分钟 lease + `execOnSlave` 守门；9+9 测试
+- [ ] **三端实机**：equal 建卡/回程卡/captain 兜底/远程 SSH/lease
+
+### M1+ · 可靠性 / 同步 / 常驻专家
+
+- [x] **结构化报告 + stage 派生**：卡正文 append-only 六态报告行 + 单一 Attention；`taskcard report` CLI；`stage.mjs` 只读派生 `done/delivery-failed/awaiting-answer/blocked/failed/ready-unflipped/stalled/working/waiting-deps/queued/idle/unknown`
+- [x] **面板 M1 首屏**：`/api/state` 带 `cards[].stage/stageLabel/needsPerson` 与 `attention[]`；总控“待你处理”列表；看板阶段徽标
+- [x] **面板回答/报告按钮**：进度/等待回答/报告完成/回答，后端复用 `taskcard report` 护栏；10 项测试
+- [x] **Attention 跨端 outbox**（answer 行 → owner outbox → owner 会话注入；10s 扫描/去重；5 项测试）
+- [x] **跨角色 task-handoff**（改 owner + 进度行 + A2A/notices 通知；8 项测试）
+- [x] **持久 assignment + poller 四级模式**：assignments.json（pending/running/ended）、session 复用（注入失败不新建会话）、`off/observe/notify/auto`、stage `delivery-failed`/assignment 证据；测试 17+12+9
+- [x] **durable outbox 核心**：先落盘/幂等/退避/stream 保序/lease/crash recovery；22 项测试
+- [x] **poller/notices/A2A receive 走 outbox**：enqueue + drain；失败在 `/api/state` 汇总、`/api/outbox` 可查看/retry/drop
+- [x] **A2A send 走 outbox + 回落**：先入队；离线/永久错误立即写 notices；瞬时错误退避
+- [x] **同步加速（panel）**：ls-remote 跳过 fetch、变更→commit→push→fetch/merge 计时、2s 文件监听、A2A `sync-hint`、冲突年龄
+- [x] **同步加速（daemon）**：阶段计时落 `sync.state.json`、2s 文件唤醒、push 后 hint 文件；panel 转发 A2A；7 项测试
+- [x] **专家核心（M4）**：headless runner（session/usage/final/超时）+ profile 配置 + 里程碑检测（done/rework/P0/deps/phase，去重持久化）；15+11+11 项测试
+- [x] **专家 supervisor/panel（observe/notify）**：host 检测、周期扫描、would 记录、notify 通知、面板状态；10 项测试
+- [x] **专家手动执行（M4）**：沙箱副本、budget 确认、headless runner、报告回写 `audit/`/`guidance/`；`read-only` 权限（final 文本报告）；专家记忆 + `experts/jobs.jsonl` 跨宿主任务日志；12+20 项测试
+- [x] **专家 A2A 端点 + 面板运行表单**：19400 单端口按 `to=guide|reviewer` 路由到 expert outbox；4 项测试
+- [x] **专家 auto 执行器**：里程碑 auto → expert outbox → 预算/单模式并发守门 → 报告；9 项测试
+- [x] **远端 expert peers / A2A 多角色 token**：host peer 合成 guide/reviewer、host 可轮换专家 token；5 项测试
+- [ ] **三端实机演练**：A2A/outbox/专家/同步全链路
+- [ ] **read-only 真机验证**：真实写工具下的只读边界
+
+## v1.8 · 产品化（代码完成，2026-11-16）
+
+> 代码与本地回归完成；剩余为真实环境验收：三端 equal/relay/A2A/专家链路、真实 dsh session 角色切换、统一包角色密钥分发、跨宿主专家 HA。
+
+- [x] **传输方案 presets**：`github-only / tailscale-hybrid / relay-hybrid / relay-only`；`team.transport`、自动推荐、显式选择、结构化依赖错误、Transport Doctor、团队向导下拉/体检；core 24 + panel 15 项测试
+- [x] **relay 服务与事实源切换（代码完成）**：relay-hybrid 镜像/回落、relay-only 备份导出、`init-relay.ps1`、Doctor `ls-remote` 实际探测
+  - 已落地核心：bare git remote、sync-daemon + panel 优先级/回落、`/api/relay/backup|status`、`init-relay.ps1`、`Transport Doctor` 实际 `ls-remote` 探测；core 11 + panel 13 + daemon 7 项测试
+  - 验收待：真实 relay 宿主、Tailscale/SSH ACL、三端 RTT/断线/备份恢复
+- [x] **统一客户端 + 运行时角色切换（代码完成）**：一个安装包、setup 选角色、多 agent preset 新会话切换
+  - 已落地：`write-role-presets.mjs`（一个 profile 三 preset）、`switch-role.mjs`（本地角色 + 默认 preset）、面板“设置 → 角色切换”/`/api/roles`；`pack.mjs --role unified` + setup 首次选角色 + 多 preset 配置；core 21+10 + panel 11 + dsh dump-config 5 项测试
+  - 验收待：真实 session 创建/切换、角色密钥分发（当前 bring-your-own：`pkg/secrets/<role>`）
+- [x] **members.json roster（基础）**：device→person→role 认领、角色冲突/force、captain 显式确认/转移、配对体检；core 16 + panel 12 项测试
+- [x] **邀请/配对 bundle**：一次性邀请码（默认 24h、captain 显式确认）+ 可选邀请文件下载、邀请列表脱敏、凭码认领；core 16 + panel 13 项测试
+- [x] **完整 GUI 设置中心**：Connections / Models / Memory / Experts / Security
+  - 已落地“设置”抽屉：角色/预设切换、连接状态（repo/Tailscale/A2A/sync）、传输体检、relay 状态/备份、专家/模型状态、安全/成员/token 轮换、记忆入口；编辑入口沿用现有房间/团队设置
+- [x] **Prompt/role 版本化**：`role.md` SHA-256 记录到 `mmcas-role-versions.json`；`roles/<role>/override.md` 追加并记录 base/override/combined revision；面板设置显示当前版本；core 21 项测试
+- [x] **专家记忆 / 重启恢复 / 跨宿主任务日志**：专家报告摘要写入 `memory/<host>/YYYY-MM-DD.md`；`experts/jobs.jsonl` 随 git 同步；`expertStore.recoverInterrupted` 处理重启
+- [ ] **跨宿主专家调度 HA**：多宿主选举/自动接管；需要真实多机验收
+
+## v1.8.1 · 缺口收口（代码完成，2026-11-17；真实验收待做）
+
+- [x] **测试基线**：relay 本地 URL、sync guard 依赖复制、`scripts/test-all.mjs` 全量回归
+- [x] **跨宿主专家 HA**：`team.experts.ha` + host lease + 优先级/心跳/过期接管；A2A/supervisor/run 只认有效宿主
+- [x] **完整 GUI 设置中心**：Connections / Models / Memory / Experts / Security 可编辑分组；provider/memory/专家/权限/token/relay
+- [x] **transport 高级覆盖**：github/tailscale/a2a/relay/syncHint/factSource/fastPath/backup；冲突校验与 Doctor 展示
+- [x] **角色切换闭环**：skills 清单、git author、`team.roleModels`、active-role；真实 session 验收待做
+- [x] **角色密钥分发**：`keybundle.mjs` 加密邀请包；setup 导入 `pkg/secrets/<role>/`；unified 不再内置全角色 token
+- [x] **relay 守门**：relay-only 同步前备份年龄检查；`/api/relay/status.backupFresh`
+- [x] **notices 专家角色**：`to/from=guide|reviewer`；专家宿主消费并转 expert outbox
+- [x] **专家 setup/治理**：setup 生成 `profiles/guide|reviewer`；`manageExperts` 限制宿主/模式/预算/HA；超预算需 captain/deputy；报告通知 captain + owner/requester
+- [x] **可靠性/配置**：outbox 跨进程锁、`team.sync.hint`、`team.stage.stallMin`、A2A 接收背压
+- [x] **per-device A2A token**：members.json 存哈希；本机只存本设备 token；轮换/吊销更新哈希；旧 per-role 映射兼容
+- [x] **任务卡/提示词**：新卡 `spec: v5`；专家 prompt override `<MMCAS_HOME>/prompts/<mode>/<dimension>.md`
+- [x] **feature flags 决策**：不引入 reportV2/outbox/a2aDurable/experts.resident 双重路径；保留 permissions.mode / poller.mode
+- [x] **本地回归**：`scripts/test-all.mjs` 72/72；四包 `audit-recheck.sh` 各 133/133；gitleaks 无泄露
+- [ ] **真实环境**：三端 Tailnet/relay、真实 session 角色切换、专家真实模型/read-only、多机 HA、统一包密钥分发
 
 ## v1.2 · 实战修订（已完成，2026-09-16 发布）
 
@@ -121,9 +196,9 @@
 
 ## English
 
-- Current: **v1.6.0** (2026-11-05, tag `v1.6.0`), rolling up v1.4 vector memory search, v1.5 A2A / WebTTY, and v1.6 Guide / Reviewer. Local regressions are green; real Tailnet drills and expert-model cost calibration remain. Next: **v1.7**.
+- Current: **v1.6.0** (2026-11-05, tag `v1.6.0`), rolling up v1.4 vector memory search, v1.5 A2A / WebTTY, and v1.6 Guide / Reviewer. Local regressions are green; real Tailnet/relay drills remain; expert-model cost calibration is not an acceptance item. Next: **v1.7**.
 - **v1.5 (MVP shipped)**: A2A realtime direct channel — Tailscale 100.x + HTTP on port 19400 (separate from panel 3210/19398), peer discovery, per-role token auth with rotate/revoke, idempotency/TTL/rate limits/state persistence, heartbeat/RTT probes, exponential backoff + 429 Retry-After, session injection (followup/steer), automatic `notices/` fallback, CLI (`a2a.mjs send/ping/status/peers/config/tokens`), panel status/send, full PTY WebTTY via bundled node-pty (pipes fallback), desktop-compatible; 57 A2A tests (core 22 / adapter 10 / panel 13 / CLI 12). Remaining: backpressure/message fragmentation, real three-end Tailscale drill + Slave→Master 19400 ACL.
-- **v1.6 (core shipped; Guide / Reviewer)**: two expert roles integrated from the former external B-Audit flow — **Guide** (Master-only; stronger model; direction / model / implementation routes; `direction|model|code`) and **Reviewer** (model/code only; A/B/C findings with evidence; paper hidden). Shared runner `audit-run.mjs --mode reviewer|guide`, configs `reviewer.json`/`guide.json`, reports `audit/`/`guidance/`, panel rooms, budget guards, persistent expert work items (`experts-state.json` + history/restart recovery), Guide→candidate task card, superagent-inspired explicit-request / one-work-item / report-only discipline; guide 9 + panel 7 + expert-state 8 tests and reviewer 16 regressions. Remaining: real expert-model cost calibration.
+- **v1.6 (core shipped; Guide / Reviewer)**: two expert roles integrated from the former external B-Audit flow — **Guide** (Master-only; stronger model; direction / model / implementation routes; `direction|model|code`) and **Reviewer** (model/code only; A/B/C findings with evidence; paper hidden). Shared runner `audit-run.mjs --mode reviewer|guide`, configs `reviewer.json`/`guide.json`, reports `audit/`/`guidance/`, panel rooms, budget guards, persistent expert work items (`experts-state.json` + history/restart recovery), Guide→candidate task card, superagent-inspired explicit-request / one-work-item / report-only discipline; guide 9 + panel 7 + expert-state 8 tests and reviewer 16 regressions. Remaining: real expert-model calls; cost calibration is not an acceptance item.
 - **v1.4 (shipped with v1.6.0)**: dependency-free vector memory search (CJK bigram + Latin/number TF-IDF, inverted index, cosine, local index cache under `MMCAS_HOME`); `word|vector|hybrid|semantic` modes; optional OpenAI-compatible embeddings with batch/timeout/model checks and hybrid fallback; optional sqlite-vec `vec0` backend with role/date metadata filtering and JSON fallback; in-panel shared-memory search (`/api/memory/search`); stale-entry stats; memory archive; 87-test regression.
 - **v1.3 (shipped)**: full dsh 0.2.1 support for CLI and Desktop; merge-based profile configuration; one-click Desktop onboarding (`MMCAS-Desktop`, isolated `DSH_HOME`, panel 19398); standard preset sync (`time-context` / `tool-schedule`); reviewer config migration to `reviewer.json` with legacy `settings.yaml` / `.imported` compatibility; cold-session injection, target-session activity, audit report naming, credentials refs, and localized New Session fixes; full regression.
 - **v1.2 (shipped)**: scheduler core hardening (auto-claim poller into the mainline, fix duplicate/stale dispatch, remove the hard WIP cap, regression tests); sessions & context (enable built-in compaction, per-task session lifecycle, context waterline warnings); cross-end messaging & governance (notices, stop commands, return cards, rework flow); independent audit instance (one-click third-party audits via a local bridge); sync infra (v0.2.1 rollout, migration self-check, watchdog); packaging & defaults.

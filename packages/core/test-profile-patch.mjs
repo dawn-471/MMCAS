@@ -86,6 +86,8 @@ console.log('\n[P3] config: {} / 缺失 config / 幂等');
   check('P3 保留 reasoningEffort', /^    reasoningEffort: high$/m.test(patch));
   check('P3 重复写不产生重复 key', (patch.match(/^    model:/gm) || []).length === 1);
   check('P3 顶层条目数不变', (patch.match(/^- id:/gm) || []).length === 2);
+  patch = setEntryConfigScalars(patch, 'mmcas-panel', { port: undefined });
+  check('P3 undefined 删除旧 port', !/^\s+port:/m.test(patch), patch);
 }
 
 console.log('\n[P4] 链接与失效链接清理');

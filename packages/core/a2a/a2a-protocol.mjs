@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 
 export const A2A_VERSION = 1;
-export const ROLES = ['modeler', 'coder', 'writer'];
+export const ROLES = ['modeler', 'coder', 'writer', 'guide', 'reviewer'];
 export const KINDS = ['ping', 'query', 'reply', 'task-handoff', 'stop', 'error', 'ruling', 'info'];
 export const URGENCIES = ['normal', 'urgent'];
 export const KIND_LABEL = {

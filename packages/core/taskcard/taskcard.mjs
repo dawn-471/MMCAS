@@ -1,29 +1,44 @@
 #!/usr/bin/env node
 /**
- * MMCAS taskcard v2 —— 任务卡状态机护栏（零依赖，三状态简化版）
+ * MMCAS taskcard v5 —— 任务卡状态机护栏（三态 + 角色前缀卡号 + captain）
  *
  * 用法:
- *   node taskcard.mjs validate <tasksDir>
- *   node taskcard.mjs update <tasksDir> <id> <to-status> [--reason <原因>]   # 打回（done→todo）必填原因
+ *   node taskcard.mjs validate <tasksDir> [--as <role>]
+ *   node taskcard.mjs update <tasksDir> <id> <to-status> [--reason <原因>] [--as <role>]
  *   node taskcard.mjs list <tasksDir>
- *   node taskcard.mjs create <tasksDir> <title> --owner <role> --priority <P0|P1|P2> [--deps <T-001,T-002>] [--desc <text>]
- *   node taskcard.mjs create <tasksDir> <title> --from <coder|writer> [--desc <text>] [--evidence <证据>]   # 回程卡：owner 固定 modeler/P1
- *   node taskcard.mjs edit <tasksDir> <id> [--title <t>] [--owner <role>] [--priority <P0|P1|P2>] [--deps <T-001,T-002>] [--desc <t>]
- *   node taskcard.mjs delete <tasksDir> <id> [--force]
+ *   node taskcard.mjs create <tasksDir> <title> --owner <role> --priority <P0|P1|P2>
+ *        [--deps <T-001,T-C002>] [--desc <text>] [--as <role>]
+ *   node taskcard.mjs create <tasksDir> <title> --from <role> [--owner <role>]
+ *        [--desc <text>] [--evidence <证据>] [--as <role>]   # 回程/问题卡
+ *   node taskcard.mjs edit <tasksDir> <id> [--title <t>] [--owner <role>]
+ *        [--priority <P0|P1|P2>] [--deps <ids>] [--desc <t>] [--as <role>]
+ *   node taskcard.mjs delete <tasksDir> <id> [--force] [--as <role>]
+ *   node taskcard.mjs report <tasksDir> <id> --as <role> --state <state>
+ *        [--question <问题>] [--evidence <证据>] [--note <说明>]
  *
- * 状态机（specs/task-card.md v4）:
- *   todo -> doing -> done
- *   doing -> todo（退回）; done -> doing（打回，v1.2 语义修订进行中）
- *
- * v1.2：WIP 改为可配软约束——环境变量 MMCAS_WIP_LIMIT（正整数；0/缺省 = 不限制，并行以依赖门控为准）。
+ * 团队模式由 <workspace>/team.json 决定：
+ *   - 缺失 = legacy：captain=modeler，modeler-only 建卡/改任意卡；卡号 T-001 递增。
+ *   - equal：三角色可建卡；新卡号按创建者前缀 T-M001/T-C001/T-W001；captain 可兜底。
+ * 旧 T-001 在两种模式下都合法。行为细节见 specs/task-card.md v5。
  */
 import { readdirSync, readFileSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
+import {
+  ROLES,
+  EXPERT_ROLES,
+  ROLE_BY_PREFIX,
+  capabilities,
+  nextCardId,
+  normalizeTeam,
+  parseCardId,
+  readTeam,
+  sortCards,
+  teamPathForTasks,
+} from '../team/team.mjs';
+import { REPORT_STATES, openAttention } from './stage.mjs';
 
 const VALID_STATUS = ['todo', 'doing', 'done'];
-const VALID_ROLES = ['modeler', 'coder', 'writer'];
 const VALID_PRIORITY = ['P0', 'P1', 'P2'];
-// v1.2：0/缺省 = 不限制；仅显式配置正整数时按老语义拦截
 const WIP_LIMIT = Math.max(parseInt(process.env.MMCAS_WIP_LIMIT || '0', 10) || 0, 0);
 const TRANSITIONS = {
   todo: ['doing'],
@@ -32,241 +47,353 @@ const TRANSITIONS = {
 };
 
 function arg(name) {
-  const i = process.argv.indexOf(`--${name}`);
-  return i >= 0 ? process.argv[i + 1] : null;
+  const index = process.argv.indexOf(`--${name}`);
+  return index >= 0 ? process.argv[index + 1] : null;
+}
+
+function actorRole() {
+  const value = String(arg('as') || process.env.MMCAS_ROLE || 'modeler').trim();
+  if (!ROLES.includes(value)) throw new Error(`非法 --as: ${value}（modeler|coder|writer）`);
+  return value;
+}
+
+function loadTeam(tasksDir) {
+  const info = readTeam(path.dirname(path.resolve(tasksDir)));
+  if (info.error) throw new Error(`team.json 非法（${teamPathForTasks(tasksDir)}）：${info.error}`);
+  return { ...info, team: normalizeTeam(info.team) };
 }
 
 function parseCard(file) {
   const text = readFileSync(file, 'utf8');
-  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (!m) return { id: path.basename(file, '.md'), valid: false, error: '缺少 frontmatter' };
+  const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!match) return { id: path.basename(file, '.md'), valid: false, error: '缺少 frontmatter' };
   const fm = {};
-  for (const line of m[1].split('\n')) {
+  for (const line of match[1].split('\n')) {
     const kv = line.split(':');
     if (kv.length >= 2) fm[kv[0].trim()] = kv.slice(1).join(':').trim();
   }
+  const idInfo = parseCardId(fm.id || path.basename(file, '.md'));
   const ok = VALID_STATUS.includes(fm.status);
-  return { ...fm, id: fm.id || path.basename(file, '.md'), file, valid: ok, error: ok ? null : `非法状态: ${fm.status}` };
+  const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---/, '').trim();
+  return {
+    ...fm,
+    id: fm.id || path.basename(file, '.md'),
+    file,
+    body,
+    valid: ok && !!idInfo,
+    error: !ok ? `非法状态: ${fm.status}` : !idInfo ? `非法卡号: ${fm.id}` : null,
+  };
 }
 
 function loadCards(tasksDir) {
   if (!existsSync(tasksDir)) return [];
-  return readdirSync(tasksDir).filter((f) => f.endsWith('.md') && f !== 'README.md')
-    .map((f) => parseCard(path.join(tasksDir, f)));
+  return readdirSync(tasksDir).filter((file) => file.endsWith('.md') && file !== 'README.md')
+    .map((file) => parseCard(path.join(tasksDir, file)));
 }
 
 function parseDeps(card) {
-  return (card.deps || '').replace(/[\[\]']/g, '').split(',').map((s) => s.trim()).filter((x) => x);
+  return (card.deps || '').replace(/[\[\]']/g, '').split(',').map((item) => item.trim()).filter(Boolean);
 }
 
-// --deps 参数解析（逗号/中文逗号/空白分隔；返回 null 表示**未传**该参数）
-//
-// ⚠ 2026-09-11 修复（建模手·跨角色）：原文对 `--deps ""`（清空依赖）返回的也是 null，
-//   于是 `edit --deps ""` 走到 `depsArg !== null` 分支后 `for (const d of null)` 直接崩：
-//   `TypeError: parseDepsArg(...) is not iterable`。
-//   根因是**把"未传参数"与"传了空值"混成同一个信号**（都是 null）。
-//   现在语义清晰：null/undefined = 未传（保留原依赖）；其余值 = 已传，空值即"清空依赖"（返回 []）。
-//   这也让 `--deps ""` 成为解除依赖链的合法入口。
-function parseDepsArg(v) {
-  if (v === null || v === undefined) return null;   // 未传
-  return String(v).replace(/[\[\]']/g, '').split(/[,，\s]+/).map((s) => s.trim()).filter((x) => x);
+function parseDepsArg(value) {
+  if (value === null || value === undefined) return null;
+  return String(value).replace(/[\[\]']/g, '').split(/[,，\s]+/).map((item) => item.trim()).filter(Boolean);
 }
 
-function checkTransition(card, to, allCards, opts) {
+function checkTransition(card, to, allCards, options) {
   if (!VALID_STATUS.includes(to)) return { ok: false, reason: `目标状态非法: ${to}` };
   if (!card.valid) return { ok: false, reason: card.error };
   const allowed = TRANSITIONS[card.status] || [];
   if (!allowed.includes(to)) return { ok: false, reason: `非法迁移: ${card.status} -> ${to}（允许: ${allowed.join(', ') || '无'}）` };
-  // 依赖门控（v3）：todo -> doing 前所有 deps 必须 done
   if (to === 'doing' && card.status === 'todo') {
     const deps = parseDeps(card);
-    const pending = deps.filter((d) => {
-      const dep = (allCards || []).find((c) => c.id === d);
-      return !dep || dep.status !== 'done';
+    const pending = deps.filter((dep) => {
+      const found = (allCards || []).find((item) => item.id === dep);
+      return !found || found.status !== 'done';
     });
     if (pending.length) return { ok: false, reason: `依赖未完成，等待: ${pending.join(', ')}` };
-    // WIP 限制（v1.2：仅显式配置 MMCAS_WIP_LIMIT>0 时生效；默认不限制）
-    const doingCount = (allCards || []).filter((c) => c.status === 'doing' && c.owner === card.owner).length;
+    const doingCount = (allCards || []).filter((item) => item.status === 'doing' && item.owner === card.owner).length;
     if (WIP_LIMIT > 0 && doingCount >= WIP_LIMIT) return { ok: false, reason: `WIP 超限：${card.owner} 已有 ${doingCount} 个进行中任务（上限 ${WIP_LIMIT}）` };
   }
-  // v1.2：打回（done→todo）必须带原因；附带下游影响提示（不阻塞）
   if (to === 'todo' && card.status === 'done') {
-    const reason = String((opts && opts.reason) || '').trim();
+    const reason = String((options && options.reason) || '').trim();
     if (!reason) return { ok: false, reason: '打回必须填写原因（--reason <原因>）' };
-    const dependents = (allCards || []).filter((c) => c.id !== card.id && parseDeps(c).includes(card.id) && c.status !== 'todo');
-    return { ok: true, reason: '', warning: dependents.length ? `打回影响已开始的下游卡：${dependents.map((c) => c.id).join(', ')}（请评估是否连带重做）` : '' };
+    const dependents = (allCards || []).filter((item) => item.id !== card.id && parseDeps(item).includes(card.id) && item.status !== 'todo');
+    return { ok: true, reason: '', warning: dependents.length ? `打回影响已开始的下游卡：${dependents.map((item) => item.id).join(', ')}（请评估是否连带重做）` : '' };
   }
   return { ok: true, reason: '' };
 }
 
-// v1.2：打回辅助——原因写入批注区；rework 计数（无则置 1）
 function appendReworkNote(text, reason) {
   const line = `- ${new Date().toISOString().slice(0, 10)} 打回：${reason}`;
   if (/## 批注\s*\n/.test(text)) return text.replace(/(## 批注\s*\n)/, `$1${line}\n`);
   return text.trimEnd() + `\n\n## 批注\n${line}\n`;
 }
+
+function localStamp(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function appendReportLine(text, line) {
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((item) => /^##\s*进度记录\s*$/.test(item));
+  if (start >= 0) {
+    let end = lines.length;
+    for (let index = start + 1; index < lines.length; index++) {
+      if (/^##\s+/.test(lines[index])) { end = index; break; }
+    }
+    while (end > start + 1 && lines[end - 1].trim() === '') end--;
+    lines.splice(end, 0, line);
+    return lines.join('\n');
+  }
+  const annotation = lines.findIndex((item) => /^##\s*批注\s*$/.test(item));
+  if (annotation >= 0) {
+    lines.splice(annotation, 0, '## 进度记录', line, '');
+    return lines.join('\n');
+  }
+  return text.trimEnd() + `\n\n## 进度记录\n${line}\n`;
+}
+
 function bumpRework(text) {
-  if (/^rework: \d+$/m.test(text)) return text.replace(/^rework: (\d+)$/m, (m0, n) => `rework: ${Number(n) + 1}`);
+  if (/^rework: \d+$/m.test(text)) return text.replace(/^rework: (\d+)$/m, (match, count) => `rework: ${Number(count) + 1}`);
   if (/^deps: .*$/m.test(text)) return text.replace(/^(deps: .*)$/m, `$1\nrework: 1`);
   return text.replace(/^(updated: .*)$/m, `$1\nrework: 1`);
 }
 
-const cmd = process.argv[2];
+function assertCanModify(team, actor, card, action) {
+  const caps = capabilities(team, actor);
+  if (caps.changeAnyCard || card.owner === actor) return caps;
+  throw new Error(`仅 ${card.owner} 或 captain 可${action} ${card.id}（当前角色 ${actor}）`);
+}
+
+function assertCanCreate(team, actor) {
+  const caps = capabilities(team, actor);
+  if (!caps.createCard) throw new Error(`创建正式卡需要 captain 权限或 equal 模式（当前角色 ${actor}）`);
+  return caps;
+}
+
+const command = process.argv[2];
 const dir = process.argv[3];
-if (!cmd || !dir) {
-  console.error('用法: taskcard validate|list|create|delete <tasksDir> 或 taskcard update <tasksDir> <id> <to-status>');
+if (!command || !dir) {
+  console.error('用法: taskcard validate|list|create|edit|delete <tasksDir> 或 taskcard update <tasksDir> <id> <to-status>');
   process.exit(2);
 }
 
-if (cmd === 'list') {
-  const PRIO_ORDER = { P0: 0, P1: 1, P2: 2 };
-  const cards = loadCards(dir).sort((a, b) => {
-    const pa = PRIO_ORDER[a.priority] ?? 9;
-    const pb = PRIO_ORDER[b.priority] ?? 9;
-    if (pa !== pb) return pa - pb;
-    return a.id.localeCompare(b.id);
-  });
-  for (const c of cards) {
-    console.log(`  ${c.id.padEnd(8)} [${(c.priority || '-').padEnd(2)}] [${c.status}]  ${c.title || '(无标题)'}  owner=${c.owner || '-'}`);
-  }
-  process.exit(0);
-}
-
-if (cmd === 'validate') {
-  const cards = loadCards(dir);
-  let fail = 0;
-  const ids = new Set(cards.map((c) => c.id));
-  for (const c of cards) {
-    if (!c.valid) { console.log(`FAIL ${c.id}: ${c.error}`); fail++; }
-    if (c.owner && !VALID_ROLES.includes(c.owner)) { console.log(`FAIL ${c.id}: 非法 owner: ${c.owner}`); fail++; }
-    if (c.priority && !VALID_PRIORITY.includes(c.priority)) { console.log(`FAIL ${c.id}: 非法 priority: ${c.priority}`); fail++; }
-    for (const dep of parseDeps(c)) {
-      if (!ids.has(dep)) { console.log(`FAIL ${c.id}: 依赖不存在 ${dep}`); fail++; }
+try {
+  if (command === 'list') {
+    const cards = sortCards(loadCards(dir));
+    for (const card of cards) {
+      console.log(`  ${String(card.id).padEnd(10)} [${(card.priority || '-').padEnd(2)}] [${card.status}]  ${card.title || '(无标题)'}  owner=${card.owner || '-'}`);
     }
-  }
-  console.log(fail === 0 ? `OK 全部 ${cards.length} 张任务卡校验通过` : `${fail} 项问题`);
-  process.exit(fail === 0 ? 0 : 1);
-}
-
-if (cmd === 'update') {
-  const id = process.argv[4];
-  const to = process.argv[5];
-  const reason = arg('reason');
-  const cards = loadCards(dir);
-  const card = cards.find((c) => c.id === id);
-  if (!card) { console.error(`未找到任务卡: ${id}`); process.exit(2); }
-  const r = checkTransition(card, to, cards, { reason });
-  if (!r.ok) { console.error(`拒绝: ${r.reason}`); process.exit(1); }
-  let newText = readFileSync(card.file, 'utf8');
-  const updated = new Date().toISOString().slice(0, 10);
-  newText = newText
-    .replace(/^status: .*$/m, `status: ${to}`)
-    .replace(/^updated: .*$/m, `updated: ${updated}`);
-  // v1.2：打回（done→todo）——原因入批注 + rework 计数
-  if (card.status === 'done' && to === 'todo') {
-    newText = appendReworkNote(newText, String(reason || '').trim());
-    newText = bumpRework(newText);
-  }
-  writeFileSync(card.file, newText);
-  console.log(`OK ${id}: ${card.status} -> ${to}${r.warning ? '（注意：' + r.warning + '）' : ''}`);
-  process.exit(0);
-}
-
-if (cmd === 'create') {
-  const title = process.argv[4];
-  const fromRole = arg('from');
-  // v1.2：回程卡受限通道（T3.3）——coder/writer → modeler；字段组合由护栏固定
-  if (fromRole) {
-    if (!['coder', 'writer'].includes(fromRole)) { console.error(`--from 非法: ${fromRole}（仅 coder|writer）`); process.exit(2); }
-    if (arg('owner') || arg('priority') || arg('deps')) { console.error('回程卡通道不接受 --owner/--priority/--deps（由护栏固定为 modeler/P1/无依赖）'); process.exit(2); }
-    if (!title) { console.error('用法: taskcard create <tasksDir> <标题> --from <coder|writer> [--desc <说明>] [--evidence <证据引用>]'); process.exit(2); }
-    const desc0 = arg('desc') || '';
-    const evidence0 = arg('evidence') || '';
-    const cards0 = loadCards(dir);
-    const nums0 = cards0.map((c) => parseInt(c.id.replace(/\D/g, ''), 10) || 0);
-    const id0 = `T-${String((nums0.length ? Math.max(...nums0) : 0) + 1).padStart(3, '0')}`;
-    const today0 = new Date().toISOString().slice(0, 10);
-    const card0 = `---\nid: ${id0}\ntitle: ${title}\nstatus: todo\nowner: modeler\npriority: P1\ncreated: ${today0}\nupdated: ${today0}\ndeps: []\norigin: ${fromRole}\n---\n## 问题描述\n${desc0 || title}\n\n## 证据引用\n${evidence0 || '（待补充）'}\n\n## 进度记录\n\n## 批注\n`;
-    writeFileSync(path.join(dir, `${id0}.md`), card0);
-    console.log(`OK 已创建回程卡 ${id0}（origin=${fromRole} → owner=modeler, P1）`);
     process.exit(0);
   }
-  const owner = arg('owner') || 'coder';
-  const desc = arg('desc') || '';
-  const priority = arg('priority') || 'P1';
-  const deps = parseDepsArg(arg('deps')) || [];
-  if (!title) { console.error('用法: taskcard create <tasksDir> <标题> --owner <role> --priority <P0|P1|P2> [--deps <T-001,T-002>] [--desc <说明>]'); process.exit(2); }
-  if (!VALID_ROLES.includes(owner)) { console.error(`非法 owner: ${owner}`); process.exit(2); }
-  if (!VALID_PRIORITY.includes(priority)) { console.error(`非法 priority: ${priority}`); process.exit(2); }
-  const cards = loadCards(dir);
-  const knownIds = new Set(cards.map((c) => c.id));
-  for (const d of deps) {
-    if (!knownIds.has(d)) { console.error(`依赖不存在: ${d}`); process.exit(2); }
-  }
-  const nums = cards.map((c) => parseInt(c.id.replace(/\D/g, ''), 10) || 0);
-  const next = (nums.length ? Math.max(...nums) : 0) + 1;
-  const id = `T-${String(next).padStart(3, '0')}`;
-  const today = new Date().toISOString().slice(0, 10);
-  const card = `---\nid: ${id}\ntitle: ${title}\nstatus: todo\nowner: ${owner}\npriority: ${priority}\ncreated: ${today}\nupdated: ${today}\ndeps: [${deps.join(', ')}]\n---\n## 目标\n${desc || title}\n\n## 产出物\n- [ ]\n\n## 进度记录\n\n## 批注\n`;
-  writeFileSync(path.join(dir, `${id}.md`), card);
-  console.log(`OK 已创建 ${id}（owner=${owner}${deps.length ? `, deps=[${deps.join(', ')}]` : ''}）`);
-  process.exit(0);
-}
 
-if (cmd === 'edit') {
-  const id = process.argv[4];
-  const title = arg('title');
-  const owner = arg('owner');
-  const desc = arg('desc');
-  const priority = arg('priority');
-  const depsArg = arg('deps');
-  const cards = loadCards(dir);
-  const card = cards.find((c) => c.id === id);
-  if (!card) { console.error(`未找到任务卡: ${id}`); process.exit(2); }
-  if (owner && !VALID_ROLES.includes(owner)) { console.error(`非法 owner: ${owner}`); process.exit(2); }
-  if (priority && !VALID_PRIORITY.includes(priority)) { console.error(`非法 priority: ${priority}`); process.exit(2); }
-  if (depsArg !== null) {
-    const knownIds = new Set(cards.map((c) => c.id));
-    for (const d of parseDepsArg(depsArg)) {
-      if (d === id) { console.error(`依赖不能指向自己: ${id}`); process.exit(2); }
-      if (!knownIds.has(d)) { console.error(`依赖不存在: ${d}`); process.exit(2); }
+  if (command === 'validate') {
+    const cards = loadCards(dir);
+    const teamInfo = loadTeam(dir);
+    const team = teamInfo.team;
+    const ids = new Set(cards.map((card) => card.id));
+    let fail = 0;
+    if (!ROLES.includes(team.captain)) { console.log(`FAIL team.json: 非法 captain ${team.captain}`); fail++; }
+    for (const card of cards) {
+      if (!card.valid) { console.log(`FAIL ${card.id}: ${card.error}`); fail++; }
+      if (path.basename(card.file, '.md') !== card.id) { console.log(`FAIL ${card.id}: 文件名与 id 不一致`); fail++; }
+      if (card.owner && !ROLES.includes(card.owner)) { console.log(`FAIL ${card.id}: 非法 owner: ${card.owner}`); fail++; }
+      const createdBy = card.createdBy || card.origin;
+      if (createdBy && !ROLES.includes(createdBy) && !EXPERT_ROLES.includes(createdBy)) {
+        console.log(`FAIL ${card.id}: 非法 createdBy/origin: ${createdBy}`); fail++;
+      }
+      if (card.priority && !VALID_PRIORITY.includes(card.priority)) { console.log(`FAIL ${card.id}: 非法 priority: ${card.priority}`); fail++; }
+      for (const dep of parseDeps(card)) {
+        if (!ids.has(dep)) { console.log(`FAIL ${card.id}: 依赖不存在 ${dep}`); fail++; }
+      }
     }
+    const seen = new Set();
+    for (const card of cards) {
+      if (seen.has(card.id)) { console.log(`FAIL ${card.id}: 卡号重复`); fail++; }
+      seen.add(card.id);
+    }
+    console.log(fail === 0 ? `OK 全部 ${cards.length} 张任务卡校验通过（mode=${team.permissions.mode}）` : `${fail} 项问题`);
+    process.exit(fail === 0 ? 0 : 1);
   }
-  if (!title && !owner && !desc && !priority && depsArg === null) {
-    console.error('edit 至少需要一个 --title/--owner/--priority/--deps/--desc');
-    process.exit(2);
-  }
-  let text = readFileSync(card.file, 'utf8');
-  const today = new Date().toISOString().slice(0, 10);
-  if (title) text = text.replace(/^title: .*$/m, `title: ${title}`);
-  if (owner) text = text.replace(/^owner: .*$/m, `owner: ${owner}`);
-  if (priority) text = text.replace(/^priority: .*$/m, `priority: ${priority}`);
-  if (depsArg !== null) text = text.replace(/^deps: .*$/m, `deps: [${parseDepsArg(depsArg).join(', ')}]`);
-  if (desc) text = text.replace(/^## 目标\n[\s\S]*?(?=\n## 产出物)/, `## 目标\n${desc}`);
-  text = text.replace(/^updated: .*$/m, `updated: ${today}`);
-  writeFileSync(card.file, text);
-  const fields = [title && 'title', owner && 'owner', priority && 'priority', depsArg !== null && 'deps', desc && 'desc'].filter(Boolean);
-  console.log(`OK ${id} 已更新（${fields.join(', ')}）`);
-  process.exit(0);
-}
 
-if (cmd === 'delete') {
-  const id = process.argv[4];
-  const force = process.argv.includes('--force');
-  const cards = loadCards(dir);
-  const card = cards.find((c) => c.id === id);
-  if (!card) { console.error(`未找到任务卡: ${id}`); process.exit(2); }
-  // 被依赖防护：删除会让下游卡永久等待（DAG 死锁）
-  const dependents = cards.filter((c) => c.id !== id && parseDeps(c).includes(id));
-  if (dependents.length && !force) {
-    console.error(`拒绝: ${id} 被以下卡依赖，删除会造成依赖死锁: ${dependents.map((c) => c.id).join(', ')}`);
-    console.error(`（先解除其 deps，或确认无误后用 --force 强制删除）`);
-    process.exit(1);
+  if (command === 'report') {
+    const id = process.argv[4];
+    const state = String(arg('state') || '').trim();
+    if (!REPORT_STATES.includes(state)) throw new Error(`非法 --state: ${state}（${REPORT_STATES.join('|')}）`);
+    const actor = actorRole();
+    const team = loadTeam(dir).team;
+    const cards = loadCards(dir);
+    const card = cards.find((item) => item.id === id);
+    if (!card) throw new Error(`未找到任务卡: ${id}`);
+    if (state === 'answer') {
+      const attention = openAttention(card);
+      if (!attention) throw new Error('当前没有未回答的 Attention');
+      const text = String(arg('note') || arg('answer') || '').trim();
+      if (!text) throw new Error('answer 需要 --note <回答>');
+      let body = readFileSync(card.file, 'utf8');
+      body = appendReportLine(body, `- ${localStamp()} [${actor}|answer] ${text}`);
+      body = body.replace(/^updated: .*$/m, `updated: ${new Date().toISOString().slice(0, 10)}`);
+      writeFileSync(card.file, body);
+      console.log(`OK ${id} 已记录回答（${attention.role} 的 Attention）`);
+      process.exit(0);
+    }
+    assertCanModify(team, actor, card, '追加报告');
+    if (card.status === 'done') throw new Error('卡已完成；如需继续请先打回');
+    const question = String(arg('question') || '').trim();
+    const evidence = String(arg('evidence') || '').trim();
+    const note = String(arg('note') || '').trim();
+    if (state === 'waiting') {
+      if (!question) throw new Error('waiting 需要 --question <一个具体问题>');
+      if (openAttention(card)) throw new Error('已有未回答的 Attention；先回答或撤回');
+    }
+    const defaults = { progress: '进展', ready: '完成，待落 done', blocked: '受阻', failed: '失败', dropped: '无需处理' };
+    const text = state === 'waiting'
+      ? `问题：${question}${evidence ? ` 证据：${evidence}` : ''}${note ? ` ${note}` : ''}`
+      : (note || evidence || defaults[state] || '');
+    let body = readFileSync(card.file, 'utf8');
+    body = appendReportLine(body, `- ${localStamp()} [${actor}|${state}] ${text}`);
+    body = body.replace(/^updated: .*$/m, `updated: ${new Date().toISOString().slice(0, 10)}`);
+    writeFileSync(card.file, body);
+    console.log(`OK ${id} 已记录报告 [${state}]`);
+    process.exit(0);
   }
-  unlinkSync(card.file);
-  console.log(`OK 已删除 ${id}${dependents.length ? `（强制，${dependents.length} 张下游卡依赖已断）` : ''}`);
-  process.exit(0);
-}
 
-console.error('未知命令');
-process.exit(2);
+  if (command === 'update') {
+    const id = process.argv[4];
+    const to = process.argv[5];
+    const reason = arg('reason');
+    const actor = actorRole();
+    const team = loadTeam(dir).team;
+    const cards = loadCards(dir);
+    const card = cards.find((item) => item.id === id);
+    if (!card) throw new Error(`未找到任务卡: ${id}`);
+    assertCanModify(team, actor, card, '修改');
+    const result = checkTransition(card, to, cards, { reason });
+    if (!result.ok) { console.error(`拒绝: ${result.reason}`); process.exit(1); }
+    let text = readFileSync(card.file, 'utf8');
+    const updated = new Date().toISOString().slice(0, 10);
+    text = text.replace(/^status: .*$/m, `status: ${to}`)
+      .replace(/^updated: .*$/m, `updated: ${updated}`);
+    if (card.status === 'done' && to === 'todo') {
+      text = appendReworkNote(text, String(reason || '').trim());
+      text = bumpRework(text);
+    }
+    writeFileSync(card.file, text);
+    console.log(`OK ${id}: ${card.status} -> ${to}${result.warning ? '（注意：' + result.warning + '）' : ''}`);
+    process.exit(0);
+  }
+
+  if (command === 'create') {
+    const title = process.argv[4];
+    const fromRole = arg('from');
+    const actor = actorRole();
+    const team = loadTeam(dir).team;
+    if (!title) {
+      console.error('用法: taskcard create <tasksDir> <标题> [--owner <role>] [--priority P0-P2] [--deps ids] [--desc 说明] [--from <role>] [--as <role>]');
+      process.exit(2);
+    }
+    if (fromRole) {
+      const fromCaps = capabilities(team, fromRole);
+      if (!fromCaps.backCard) throw new Error(`回程卡来源角色非法: ${fromRole}（mode=${team.permissions.mode}）`);
+      if (arg('priority') || arg('deps')) throw new Error('回程卡通道不接受 --priority/--deps（由护栏固定为 P1/无依赖）');
+      if (arg('owner') && team.permissions.mode !== 'equal') throw new Error('legacy 回程卡不接受 --owner（owner 固定 captain/modeler）');
+      const owner = String(arg('owner') || team.captain).trim();
+      if (!ROLES.includes(owner)) throw new Error(`非法 owner: ${owner}`);
+      const cards = loadCards(dir);
+      const id = nextCardId(cards, team, fromRole);
+      const today = new Date().toISOString().slice(0, 10);
+      const desc = arg('desc') || '';
+      const evidence = arg('evidence') || '';
+      const card = `---\nid: ${id}\ntitle: ${title}\nstatus: todo\nspec: v5\nowner: ${owner}\ncreatedBy: ${fromRole}\npriority: P1\ncreated: ${today}\nupdated: ${today}\ndeps: []\norigin: ${fromRole}\n---\n## 问题描述\n${desc || title}\n\n## 证据引用\n${evidence || '（待补充）'}\n\n## 进度记录\n\n## 批注\n`;
+      writeFileSync(path.join(dir, `${id}.md`), card);
+      console.log(`OK 已创建回程卡 ${id}（origin=${fromRole} → owner=${owner}, P1）`);
+      process.exit(0);
+    }
+    assertCanCreate(team, actor);
+    const owner = arg('owner') || 'coder';
+    const desc = arg('desc') || '';
+    const priority = arg('priority') || 'P1';
+    const deps = parseDepsArg(arg('deps')) || [];
+    if (!ROLES.includes(owner)) throw new Error(`非法 owner: ${owner}`);
+    if (!VALID_PRIORITY.includes(priority)) throw new Error(`非法 priority: ${priority}`);
+    const cards = loadCards(dir);
+    const knownIds = new Set(cards.map((card) => card.id));
+    for (const dep of deps) {
+      if (!knownIds.has(dep)) throw new Error(`依赖不存在: ${dep}`);
+    }
+    const id = nextCardId(cards, team, actor);
+    const today = new Date().toISOString().slice(0, 10);
+    const card = `---\nid: ${id}\ntitle: ${title}\nstatus: todo\nspec: v5\nowner: ${owner}\ncreatedBy: ${actor}\npriority: ${priority}\ncreated: ${today}\nupdated: ${today}\ndeps: [${deps.join(', ')}]\n---\n## 目标\n${desc || title}\n\n## 产出物\n- [ ]\n\n## 进度记录\n\n## 批注\n`;
+    writeFileSync(path.join(dir, `${id}.md`), card);
+    console.log(`OK 已创建 ${id}（owner=${owner}${deps.length ? `, deps=[${deps.join(', ')}]` : ''}）`);
+    process.exit(0);
+  }
+
+  if (command === 'edit') {
+    const id = process.argv[4];
+    const title = arg('title');
+    const owner = arg('owner');
+    const desc = arg('desc');
+    const priority = arg('priority');
+    const depsArg = arg('deps');
+    const actor = actorRole();
+    const team = loadTeam(dir).team;
+    const cards = loadCards(dir);
+    const card = cards.find((item) => item.id === id);
+    if (!card) throw new Error(`未找到任务卡: ${id}`);
+    const caps = assertCanModify(team, actor, card, '编辑');
+    if (owner && !ROLES.includes(owner)) throw new Error(`非法 owner: ${owner}`);
+    if (owner && !caps.changeAnyCard && owner !== card.owner) throw new Error('只有 captain 可改 owner');
+    if (priority && !VALID_PRIORITY.includes(priority)) throw new Error(`非法 priority: ${priority}`);
+    if (depsArg !== null) {
+      const knownIds = new Set(cards.map((item) => item.id));
+      for (const dep of parseDepsArg(depsArg)) {
+        if (dep === id) throw new Error(`依赖不能指向自己: ${id}`);
+        if (!knownIds.has(dep)) throw new Error(`依赖不存在: ${dep}`);
+      }
+    }
+    if (!title && !owner && !desc && !priority && depsArg === null) {
+      throw new Error('edit 至少需要一个 --title/--owner/--priority/--deps/--desc');
+    }
+    let text = readFileSync(card.file, 'utf8');
+    const today = new Date().toISOString().slice(0, 10);
+    if (title) text = text.replace(/^title: .*$/m, `title: ${title}`);
+    if (owner) text = text.replace(/^owner: .*$/m, `owner: ${owner}`);
+    if (priority) text = text.replace(/^priority: .*$/m, `priority: ${priority}`);
+    if (depsArg !== null) text = text.replace(/^deps: .*$/m, `deps: [${parseDepsArg(depsArg).join(', ')}]`);
+    if (desc) text = text.replace(/^## 目标\n[\s\S]*?(?=\n## 产出物)/, `## 目标\n${desc}`);
+    text = text.replace(/^updated: .*$/m, `updated: ${today}`);
+    writeFileSync(card.file, text);
+    const fields = [title && 'title', owner && 'owner', priority && 'priority', depsArg !== null && 'deps', desc && 'desc'].filter(Boolean);
+    console.log(`OK ${id} 已更新（${fields.join(', ')}）`);
+    process.exit(0);
+  }
+
+  if (command === 'delete') {
+    const id = process.argv[4];
+    const force = process.argv.includes('--force');
+    const actor = actorRole();
+    const team = loadTeam(dir).team;
+    const cards = loadCards(dir);
+    const card = cards.find((item) => item.id === id);
+    if (!card) throw new Error(`未找到任务卡: ${id}`);
+    assertCanModify(team, actor, card, '删除');
+    const dependents = cards.filter((item) => item.id !== id && parseDeps(item).includes(id));
+    if (dependents.length && !force) {
+      console.error(`拒绝: ${id} 被以下卡依赖，删除会造成依赖死锁: ${dependents.map((item) => item.id).join(', ')}`);
+      console.error('（先解除其 deps，或确认无误后用 --force 强制删除）');
+      process.exit(1);
+    }
+    unlinkSync(card.file);
+    console.log(`OK 已删除 ${id}${dependents.length ? `（强制，${dependents.length} 张下游卡依赖已断）` : ''}`);
+    process.exit(0);
+  }
+
+  console.error('未知命令');
+  process.exit(2);
+} catch (error) {
+  console.error('拒绝: ' + String(error && error.message ? error.message : error));
+  process.exit(1);
+}

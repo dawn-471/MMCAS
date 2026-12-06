@@ -57,7 +57,7 @@ if (r.status !== 0) console.log((r.stderr || r.stdout || '').trim());
   check('WC1 desktop patch 存在', existsSync(desktop));
   check('WC1 web patch 含 a2aPort=19401', /a2aPort:\s*19401/.test(webText));
   check('WC1 desktop patch 含 a2aPort=19401', /a2aPort:\s*19401/.test(desktopText));
-  check('WC1 desktop panel port 仍为 19398', /port:\s*19398/.test(desktopText));
+  check('WC1 desktop panel 不再写 legacy port', !/^\s+port:/m.test(desktopText));
   check('WC1 web profile 含 mmcas-panel', /id:\s*mmcas-panel/.test(webText));
 }
 

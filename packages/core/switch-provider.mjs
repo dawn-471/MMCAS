@@ -57,7 +57,15 @@ function parseProviders(text) {
       if (key === 'name') cur.name = val;
       else if (key === 'base_url') cur.base_url = val;
       else if (key === 'api_key') cur.api_key = val;
-      else if (key === 'models') { models = cur.models; } // 列表开始
+      else if (key === 'models') {
+        const inline = val.replace(/\s+#.*$/, '').trim();
+        if (inline.startsWith('[') && inline.endsWith(']')) {
+          cur.models = inline.slice(1, -1).split(',').map((x) => x.trim()).filter(Boolean);
+          models = null;
+        } else {
+          models = cur.models; // 列表开始
+        }
+      }
     }
     if (indent === 6 && models) {
       models.push(body.replace(/^-\s*/, '').trim());
@@ -194,6 +202,19 @@ if (!existsSync(configPath)) {
 const providers = parseProviders(readFileSync(configPath, 'utf8'));
 
 if (cmd === 'list') {
+  if (process.argv.includes('--json')) {
+    console.log(JSON.stringify({
+      configPath,
+      providers: providers.map((p) => ({
+        id: p.id,
+        name: p.name,
+        base_url: p.base_url,
+        models: p.models || [],
+        hasKey: !!p.api_key,
+      })),
+    }));
+    process.exit(0);
+  }
   console.log('providers.yaml 中的 API 来源:');
   for (const p of providers) {
     const keyShown = p.api_key ? `key=${p.api_key.slice(0, 6)}...` : 'key=未填';

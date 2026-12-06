@@ -40,9 +40,10 @@ New-Item -ItemType Directory -Path $scratch | Out-Null
 $repo = Join-Path $scratch 'repo'
 $bare = Join-Path $scratch 'origin.git'
 $logs = Join-Path $scratch 'logs'
-$DAEMON = Join-Path $scratch 'sync-daemon.under-test.mjs'
+$syncDir = Join-Path $scratch 'sync'
+$DAEMON = Join-Path $syncDir 'sync-daemon.under-test.mjs'
 $CONFIG = Join-Path $scratch 'sync.config.json'
-New-Item -ItemType Directory -Path $repo, $logs | Out-Null
+New-Item -ItemType Directory -Path $repo, $logs, $syncDir, (Join-Path $scratch 'team') | Out-Null
 
 function Write-NoBom([string]$path, [string]$text) {
     [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
@@ -86,7 +87,7 @@ function Run-Daemon([int]$Seconds, [string]$tag) {
     Write-Output "----- [$tag] daemon log -----"
     if (Test-Path (Join-Path $logs 'sync.log')) {
         Get-Content (Join-Path $logs 'sync.log') -Encoding utf8 | ForEach-Object { "   $_" }
-    } else { Write-Output "   (no log file)" }
+    } else { Write-Output "   (no log file)"; Write-Output "   !! SANITY FAIL: daemon produced no log; this run proves NOTHING" }
     $st = Join-Path $logs 'sync.state.json'
     if (Test-Path $st) { Write-Output ("   state: " + ((Get-Content $st -Raw -Encoding utf8) -replace '\s+', ' ')) }
     $logTxt = ''
@@ -97,6 +98,18 @@ function Run-Daemon([int]$Seconds, [string]$tag) {
 Init-Repo
 Write-Cfg
 Copy-Item $DaemonSrc $DAEMON -Force
+$teamSrc = Join-Path (Split-Path (Split-Path $DaemonSrc -Parent) -Parent) 'team\relay.mjs'
+$teamDst = Join-Path $scratch 'team'
+New-Item -ItemType Directory -Path $teamDst -Force | Out-Null
+$teamTransportSrc = Join-Path (Split-Path (Split-Path $DaemonSrc -Parent) -Parent) 'team\transport.mjs'
+if (Test-Path $teamSrc) {
+    Copy-Item $teamSrc (Join-Path $teamDst 'relay.mjs') -Force
+    if (Test-Path $teamTransportSrc) { Copy-Item $teamTransportSrc (Join-Path $teamDst 'transport.mjs') -Force }
+    else { Write-Output "!! team/transport.mjs not found next to DaemonSrc: $teamTransportSrc"; exit 2 }
+} else {
+    Write-Output "!! team/relay.mjs not found next to DaemonSrc: $teamSrc"
+    exit 2
+}
 
 Write-Output "===== A. unresolved merge conflict (expect: refuse to commit, UU preserved) ====="
 git -C $repo checkout -qb side

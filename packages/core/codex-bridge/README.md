@@ -63,4 +63,4 @@ pkg\core\start-bridge.bat
 
 ## 端口
 
-默认 3220。与 MMCAS 其他端口不冲突（3199/3200 dsh web、3210/3211 面板服务）。
+默认 3220，仅 codex-bridge 使用。MMCAS 面板走 DSH 同源 `/mmcas`，不占独立端口；A2A 仍为 19400，`MMCAS-doctor.bat` 会检查占用。

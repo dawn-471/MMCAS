@@ -2,6 +2,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { createA2AServer } from './a2a-server.mjs';
 import { discoverPeers } from './a2a-discovery.mjs';
 import { getPeerStatus, pingPeer, sendMessage, sendWithFallback } from './a2a-client.mjs';
@@ -191,6 +192,67 @@ console.log('\n[A6] 每角色 token：token→from 校验');
   const wrong = await pingPeer('modeler', { ...baseCtx, tokens: { coder: 'bad-token' } });
   check('A6 错误角色 token => 401', !wrong.ok && wrong.status === 401, wrong.status);
   await tokenServer.stop();
+}
+
+console.log('\n[A7] 接收背压');
+{
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slow = createA2AServer({
+    role: 'modeler',
+    token: 'secret',
+    bind: '127.0.0.1',
+    port: 0,
+    maxQueueDepth: 1,
+    onMessage: async () => { await gate; return true; },
+  });
+  const addr = await slow.start();
+  const send = (id) => fetch('http://127.0.0.1:' + addr.port + '/a2a/v1/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer secret' },
+    body: JSON.stringify(makeMessage({ id, from: 'coder', to: 'modeler', kind: 'info', body: 'slow' })),
+  });
+  const first = send('A-20261117-000001-aaaa');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const second = await fetch('http://127.0.0.1:' + addr.port + '/a2a/v1/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer secret' },
+    body: JSON.stringify(makeMessage({ id: 'A-20261117-000002-bbbb', from: 'coder', to: 'modeler', kind: 'info', body: 'full' })),
+  });
+  const body = await second.json().catch(() => ({}));
+  check('A7 队列满返回 503', second.status === 503 && body.retryAfter === 5, second.status + ' ' + JSON.stringify(body));
+  check('A7 Retry-After 头', second.headers.get('retry-after') === '5', second.headers.get('retry-after'));
+  release();
+  const firstRes = await first;
+  check('A7 首条仍成功', firstRes.status === 200, firstRes.status);
+  check('A7 状态暴露背压', slow.status().backpressure.maxQueueDepth === 1 && slow.status().backpressure.inFlight === 0, JSON.stringify(slow.status().backpressure));
+  await slow.stop();
+}
+
+console.log('\n[A8] per-device token 哈希鉴权');
+{
+  const token = 'device-token-b';
+  const hash = createHash('sha256').update(token).digest('hex');
+  const deviceServer = createA2AServer({
+    role: 'modeler',
+    tokenHashes: { [hash]: 'coder' },
+    bind: '127.0.0.1',
+    port: 0,
+    peerRoles: { coder: { ip: '127.0.0.1' } },
+    onMessage: async () => true,
+  });
+  const addr = await deviceServer.start();
+  const ok = await fetch('http://127.0.0.1:' + addr.port + '/a2a/v1/ping', { headers: { Authorization: 'Bearer ' + token } });
+  check('A8 哈希 token ping 200', ok.status === 200, ok.status);
+  const bad = await fetch('http://127.0.0.1:' + addr.port + '/a2a/v1/ping', { headers: { Authorization: 'Bearer other' } });
+  check('A8 未注册 token 401', bad.status === 401, bad.status);
+  const sent = await fetch('http://127.0.0.1:' + addr.port + '/a2a/v1/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+    body: JSON.stringify(makeMessage({ from: 'coder', to: 'modeler', kind: 'info', body: 'device' })),
+  });
+  check('A8 哈希 token 发消息 200', sent.status === 200, sent.status);
+  await deviceServer.stop();
 }
 
 await serverB.stop();

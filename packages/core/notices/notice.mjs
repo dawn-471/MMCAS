@@ -19,7 +19,8 @@
 import { readdirSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 
-const VALID_TO = ['modeler', 'coder', 'writer', 'all'];
+const VALID_TO = ['modeler', 'coder', 'writer', 'guide', 'reviewer', 'all'];
+const VALID_FROM = ['modeler', 'coder', 'writer', 'guide', 'reviewer'];
 const VALID_KIND = ['ruling', 'error', 'stop', 'info'];
 
 function arg(name) {
@@ -58,6 +59,7 @@ if (cmd === 'send') {
   const scope = arg('scope') || '';
   if (!body || !to) { console.error('send 需要 --to 与 --body'); process.exit(2); }
   if (!VALID_TO.includes(to)) { console.error(`--to 非法: ${to}（${VALID_TO.join('|')}）`); process.exit(2); }
+  if (!VALID_FROM.includes(from)) { console.error(`--from 非法: ${from}（${VALID_FROM.join('|')}）`); process.exit(2); }
   mkdirSync(dir, { recursive: true });
   const now = new Date();
   const id = 'N-' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds()) + '-' + Math.random().toString(36).slice(2, 4);

@@ -4,6 +4,23 @@ cd /d "%~dp0"
 set "FAILED="
 set "WARNED="
 
+:: ---------- 0. 统一包先选角色 ----------
+set "UNIFIED="
+if /i not "%ROLE%"=="unified" goto role_ready
+set "UNIFIED=1"
+:pick_role
+set /p "ROLE=选择本机角色 modeler/coder/writer: "
+if /i "%ROLE%"=="modeler" goto role_ready
+if /i "%ROLE%"=="coder" goto role_ready
+if /i "%ROLE%"=="writer" goto role_ready
+echo   输入无效，请重新输入。
+goto pick_role
+:role_ready
+if defined UNIFIED set "MMCAS_MULTI_PRESET=1"
+set "SECRETS=pkg\secrets"
+if exist "pkg\secrets\%ROLE%" set "SECRETS=pkg\secrets\%ROLE%"
+if defined UNIFIED echo   统一包：角色密钥放在 pkg\secrets\%ROLE%\（authkey.txt / id_ed25519 / apikey.txt / remote-key）
+
 :: ---------- 0. 管理员自提权（一次性；否则 msiexec/SSH 静默安装全部失败） ----------
 net session >nul 2>&1
 if errorlevel 1 (
@@ -43,12 +60,12 @@ if exist "%TSBIN%" (
   if not errorlevel 1 (
     echo   Tailscale 已登录，跳过上线
   ) else (
-    if exist "pkg\secrets\authkey.txt" (
-      set /p AUTHKEY=<"pkg\secrets\authkey.txt"
+    if exist "%SECRETS%\authkey.txt" (
+      set /p AUTHKEY=<"%SECRETS%\authkey.txt"
       "%TSBIN%" up --authkey=!AUTHKEY! --hostname=mmcas-%ROLE%
       if errorlevel 1 (set "FAILED=!FAILED! [1]Tailscale上线") else (echo   OK)
     ) else (
-      set "FAILED=!FAILED! [1]缺少authkey.txt"
+      if defined UNIFIED (set "WARNED=!WARNED! [1]缺少角色 authkey，跳过自动上线（可手动 tailscale up）") else (set "FAILED=!FAILED! [1]缺少authkey.txt")
     )
   )
 ) else (
@@ -59,6 +76,13 @@ if exist "%TSBIN%" (
 echo [2/9] 配置 SSH 服务（离线安装，秒级）...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%CD%\pkg\core\enable-ssh.ps1"
 if errorlevel 1 (set "WARNED=!WARNED! [2]SSH服务配置失败") else (echo   OK)
+if exist "%SECRETS%\remote-key" (
+  mkdir "%LOCALAPPDATA%\mmcas\remote-keys\%ROLE%" 2>nul
+  copy /y "%SECRETS%\remote-key" "%LOCALAPPDATA%\mmcas\remote-keys\%ROLE%\mmcas-%ROLE%" >nul
+  echo   remote SSH key OK
+) else (
+  set "WARNED=!WARNED! [2b]缺少 per-role remote key"
+)
 set "A2APORT=19400"
 if defined MMCAS_A2A_PORT set "A2APORT=%MMCAS_A2A_PORT%"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%CD%\pkg\core\enable-a2a.ps1" -Port !A2APORT!
@@ -80,6 +104,21 @@ if not defined NODEDIR (
   echo   OK
 )
 
+:: ---------- 4b. 加密邀请包（可选，v1.8.1） ----------
+if exist "pkg\secrets\invite-bundle.json" (
+  if exist "pkg\secrets\invite-code.txt" (
+    node pkg\core\team\keybundle.mjs open --bundle "pkg\secrets\invite-bundle.json" --code-file "pkg\secrets\invite-code.txt" --out "pkg\secrets\%ROLE%"
+    if errorlevel 1 (
+      set "WARNED=!WARNED! [4b]邀请包解密失败（检查邀请码/过期）"
+    ) else (
+      set "SECRETS=pkg\secrets\%ROLE%"
+      echo   加密邀请包已导入：pkg\secrets\%ROLE%
+    )
+  ) else (
+    set "WARNED=!WARNED! [4b]发现邀请包但缺少 invite-code.txt"
+  )
+)
+
 :: ---------- 5. uv（环境同步用） ----------
 echo [5/9] 解压 uv...
 if exist "pkg\uv.zip" (
@@ -98,8 +137,9 @@ if exist "pkg\uv.zip" (
 :: ---------- 6. SSH 配置（github 走 443 + deploy key）+ 克隆工作区 ----------
 echo [6/9] 配置工作区访问...
 mkdir "%USERPROFILE%\.ssh" 2>nul
-set "SSHKEY=%CD%\pkg\secrets\id_ed25519"
+set "SSHKEY=%CD%\%SECRETS%\id_ed25519"
 set "SSHKEY=!SSHKEY:\=/!"
+if not exist "%SSHKEY%" if defined UNIFIED set "WARNED=!WARNED! [6]缺少角色 deploy key（pkg\secrets\%ROLE%\id_ed25519），工作区克隆会失败；放入后重跑 setup"
 findstr /c:"Host github.com" "%USERPROFILE%\.ssh\config" >nul 2>&1
 if errorlevel 1 (
   >> "%USERPROFILE%\.ssh\config" (
@@ -139,22 +179,41 @@ if not defined REPO (
   set "GIT_SSH_COMMAND="
 )
 
-:: ---------- 7. dsh（版本锁定，避免上游漂移）+ codex CLI（PackyAPI 通道） ----------
-echo [7/9] 安装 Agent 运行环境（dsh + codex）...
+:: ---------- 7. DSH（由用户安装官方版本；setup 只检测，不安装/锁定版本）+ codex CLI ----------
+echo [7/9] 检查 Agent 运行环境（官方 DSH + codex）...
 call npm config set registry https://registry.npmmirror.com >nul 2>&1
-if not defined MMCAS_DSH_VERSION set "MMCAS_DSH_VERSION=0.2.1-rc.3"
-call npm install -g @deepseek-ai/dsh@!MMCAS_DSH_VERSION! >nul 2>&1
+set "HASCLI="
 call dsh --version >nul 2>&1
-if errorlevel 1 (set "FAILED=!FAILED! [7]dsh安装") else (echo   dsh OK)
-:: codex CLI：PackyAPI Codex 通道必需（体积约 380MB，首次安装需数分钟）
-call npm install -g @openai/codex >nul 2>&1
-call codex --version >nul 2>&1
-if errorlevel 1 (set "WARNED=!WARNED! [7]codex安装失败（PackyAPI通道不可用，DeepSeek通道不受影响）") else (echo   codex OK)
+if not errorlevel 1 set "HASCLI=1"
+if exist "pkg\core\setup\doctor.mjs" (
+  node pkg\core\setup\doctor.mjs --dsh-only --quiet
+  if errorlevel 1 (
+    set "FAILED=!FAILED! [7]未安装兼容的 DeepSeek Harness（请先从官方安装 CLI 或桌面端；需 >=0.2.1-rc.3 <0.3.0）"
+  ) else (
+    if defined HASCLI (echo   dsh CLI OK) else (echo   dsh 桌面端 OK（未发现 CLI）)
+    if not defined HASCLI set "WARNED=!WARNED! [7]未发现 dsh CLI：仅桌面端可用，MMCAS-Agent/start-agent.bat 不可用"
+  )
+) else (
+  if defined HASCLI (echo   dsh CLI OK（缺少 doctor.mjs，跳过版本检查）) else (
+    set "FAILED=!FAILED! [7]未安装 DeepSeek Harness（缺少 doctor.mjs，无法校验版本）"
+  )
+)
+:: codex CLI：仅 PackyAPI Codex 通道需要（可选，体积约 380MB）
+if exist "pkg\secrets\packy-key.txt" (
+  call npm install -g @openai/codex >nul 2>&1
+  call codex --version >nul 2>&1
+  if errorlevel 1 (set "WARNED=!WARNED! [7]codex安装失败（PackyAPI通道不可用，DeepSeek通道不受影响）") else (echo   codex OK)
+) else (
+  echo   未预配 PackyAPI key，跳过 codex（可选通道）
+)
 
 :: ---------- 8. 配置生成 ----------
 echo [8/9] 生成配置...
 if not exist "%LOCALAPPDATA%\mmcas" mkdir "%LOCALAPPDATA%\mmcas"
-if exist "pkg\secrets\a2a-tokens.json" (
+if exist "%SECRETS%\a2a-token.txt" (
+  copy /y "%SECRETS%\a2a-token.txt" "%LOCALAPPDATA%\mmcas\a2a-token.txt" >nul
+  echo   A2A device token OK
+) else if exist "pkg\secrets\a2a-tokens.json" (
   copy /y "pkg\secrets\a2a-tokens.json" "%LOCALAPPDATA%\mmcas\a2a-tokens.json" >nul
   echo   A2A per-role tokens OK
 ) else if exist "pkg\secrets\a2a-token.txt" (
@@ -165,14 +224,15 @@ if exist "pkg\secrets\a2a-tokens.json" (
 )
 :: 独立 DSH_HOME（与队友日常/历史 dsh 物理隔离：会话/工作区/skills/settings 全独立）
 set "MMDSH=%LOCALAPPDATA%\mmcas\dsh-home"
-if exist "pkg\secrets\apikey.txt" (
-  set /p APIKEY=<"pkg\secrets\apikey.txt"
+if exist "%SECRETS%\apikey.txt" (
+  set /p APIKEY=<"%SECRETS%\apikey.txt"
   setx DEEPSEEK_API_KEY "!APIKEY!" >nul
 )
+if defined UNIFIED set "MMCAS_MULTI_PRESET=1"
 node pkg\core\write-config.mjs --role %ROLE% --base "%CD%" --dsh-home "!MMDSH!"
 if errorlevel 1 set "FAILED=!FAILED! [8]write-config"
 :: PackyAPI Codex 通道（可选；缺 key 则跳过，不影响 DeepSeek 通道）
-if exist "pkg\secrets\packy-key.txt" (
+if exist "%SECRETS%\packy-key.txt" (
   set "PROXYARG="
   if exist "config\proxy.txt" for /f "usebackq delims=" %%p in ("config\proxy.txt") do set "PROXYARG=--proxy %%p"
   node pkg\core\codex-bridge\install-bridge.mjs --key-file "pkg\secrets\packy-key.txt" --dsh-home "!MMDSH!" --profiles web,desktop !PROXYARG!
@@ -185,6 +245,11 @@ if exist "pkg\secrets\apikey.txt" (
   if errorlevel 1 set "FAILED=!FAILED! [8]provider切换"
 ) else (
   set "WARNED=!WARNED! [8]未预配API key（请在页面填写）"
+)
+:: 专家 profile（v1.8.1）：按 team.json 的专家宿主/模式生成 profiles/guide|reviewer
+if exist "pkg\core\experts\setup-experts.mjs" (
+  node pkg\core\experts\setup-experts.mjs --base "%CD%" --dsh-home "!MMDSH!" --mmcas-home "%LOCALAPPDATA%\mmcas"
+  if errorlevel 1 set "WARNED=!WARNED! [8]专家 profile 生成失败（可在面板专家设置中重试）"
 )
 call npm install -g pnpm >nul 2>&1
 call pnpm --version >nul 2>&1
@@ -199,6 +264,15 @@ if not exist "!MMDSH!\profiles\web" (
   call pnpm install >nul 2>&1
   if errorlevel 1 set "FAILED=!FAILED! [8]web profile 依赖安装（面板插件不可用，可手动 cd profiles\web 后 pnpm install）"
   popd
+)
+:: 专家 profile 依赖（v1.8.1；有 profile 才安装）
+for %%e in (guide reviewer) do (
+  if exist "%LOCALAPPDATA%\mmcas\experts\dsh-home\profiles\%%e\package.json" (
+    pushd "%LOCALAPPDATA%\mmcas\experts\dsh-home\profiles\%%e"
+    call pnpm install >nul 2>&1
+    if errorlevel 1 (set "WARNED=!WARNED! [8]专家 profile %%e 依赖安装失败") else (echo   专家 profile %%e OK)
+    popd
+  )
 )
 :: 设备信息上报（Master 运维需要用户名，随 git 同步）
 if exist "workspace\docs" (
@@ -234,5 +308,6 @@ if defined FAILED echo   安装完成，但以下步骤失败：!FAILED!
 if defined FAILED echo   请截图发给维护者
 if not defined FAILED echo   安装完成！桌面双击 MMCAS-Agent 打开助手页面（如装桌面端，用 MMCAS-Desktop 启动）
 if defined WARNED echo   提示：!WARNED!
+echo   建议运行 MMCAS-doctor.bat 做版本/插件/端口自检
 echo ============================================
 pause

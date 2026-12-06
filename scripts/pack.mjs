@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * MMCAS 打包脚本（仅维护者/构建机运行）
- * 用法: node scripts/pack.mjs --role <coder|writer|modeler>
+ * 用法: node scripts/pack.mjs [--role unified|coder|writer|modeler]
+ * 默认 unified（推荐：一个安装包 + setup 首次选角色；三角色旧包仍兼容）。
  * 前置: bash scripts/download-vendor.sh（vendor/ 缓存就绪）
  * 凭证来源（仓外，本机 %LOCALAPPDATA%\mmcas\）:
  *   - tailscale-authkeys.json（auth key）
@@ -15,9 +16,9 @@ import path from 'node:path';
 import os from 'node:os';
 
 const i = process.argv.indexOf('--role');
-const ROLE = i >= 0 ? process.argv[i + 1] : null;
-if (!['coder', 'writer', 'modeler'].includes(ROLE)) {
-  console.error('用法: node scripts/pack.mjs --role coder|writer|modeler');
+const ROLE = i >= 0 ? process.argv[i + 1] : 'unified';
+if (!['coder', 'writer', 'modeler', 'unified'].includes(ROLE)) {
+  console.error('用法: node scripts/pack.mjs [--role unified|coder|writer|modeler]');
   process.exit(2);
 }
 
@@ -54,17 +55,51 @@ writeFileSync(path.join(BUILD, 'config', 'workspace-repo.txt'), readFileSync(rep
 mkdirSync(path.join(PKG, 'core', 'sync'), { recursive: true });
 mkdirSync(path.join(PKG, 'core', 'panel'), { recursive: true });
 mkdirSync(path.join(PKG, 'core', 'taskcard'), { recursive: true });
+mkdirSync(path.join(PKG, 'core', 'team'), { recursive: true });
 mkdirSync(path.join(PKG, 'core', 'memory'), { recursive: true });
 mkdirSync(path.join(PKG, 'core', 'ssh'), { recursive: true });
 mkdirSync(path.join(PKG, 'core', 'codex-bridge'), { recursive: true });
 cpSync(path.join(ROOT, 'packages', 'core', 'sync', 'sync-daemon.mjs'), path.join(PKG, 'core', 'sync', 'sync-daemon.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'write-config.mjs'), path.join(PKG, 'core', 'write-config.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'write-role-presets.mjs'), path.join(PKG, 'core', 'write-role-presets.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'switch-role.mjs'), path.join(PKG, 'core', 'switch-role.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'test-role-presets.mjs'), path.join(PKG, 'core', 'test-role-presets.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'test-role-presets-dsh.mjs'), path.join(PKG, 'core', 'test-role-presets-dsh.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'test-switch-role.mjs'), path.join(PKG, 'core', 'test-switch-role.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'test-role-switch-closure.mjs'), path.join(PKG, 'core', 'test-role-switch-closure.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'profile-patch.mjs'), path.join(PKG, 'core', 'profile-patch.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'standard-preset-021.yml'), path.join(PKG, 'core', 'standard-preset-021.yml'));
 cpSync(path.join(ROOT, 'packages', 'core', 'register-workspace.mjs'), path.join(PKG, 'core', 'register-workspace.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'switch-provider.mjs'), path.join(PKG, 'core', 'switch-provider.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'panel', 'panel.mjs'), path.join(PKG, 'core', 'panel', 'panel.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'taskcard', 'taskcard.mjs'), path.join(PKG, 'core', 'taskcard', 'taskcard.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'team.mjs'), path.join(PKG, 'core', 'team', 'team.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'transport.mjs'), path.join(PKG, 'core', 'team', 'transport.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'members.mjs'), path.join(PKG, 'core', 'team', 'members.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'invites.mjs'), path.join(PKG, 'core', 'team', 'invites.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'keybundle.mjs'), path.join(PKG, 'core', 'team', 'keybundle.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'relay.mjs'), path.join(PKG, 'core', 'team', 'relay.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'test-team.mjs'), path.join(PKG, 'core', 'team', 'test-team.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'test-transport.mjs'), path.join(PKG, 'core', 'team', 'test-transport.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'test-transport-overrides.mjs'), path.join(PKG, 'core', 'team', 'test-transport-overrides.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'test-members.mjs'), path.join(PKG, 'core', 'team', 'test-members.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'test-invites.mjs'), path.join(PKG, 'core', 'team', 'test-invites.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'test-keybundle.mjs'), path.join(PKG, 'core', 'team', 'test-keybundle.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'team', 'test-relay.mjs'), path.join(PKG, 'core', 'team', 'test-relay.mjs'));
+mkdirSync(path.join(PKG, 'core', 'assignments'), { recursive: true });
+mkdirSync(path.join(PKG, 'core', 'outbox'), { recursive: true });
+cpSync(path.join(ROOT, 'packages', 'core', 'assignments', 'assignments.mjs'), path.join(PKG, 'core', 'assignments', 'assignments.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'assignments', 'test-assignments.mjs'), path.join(PKG, 'core', 'assignments', 'test-assignments.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'outbox', 'outbox.mjs'), path.join(PKG, 'core', 'outbox', 'outbox.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'outbox', 'test-outbox.mjs'), path.join(PKG, 'core', 'outbox', 'test-outbox.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'ssh', 'remote-keys.mjs'), path.join(PKG, 'core', 'ssh', 'remote-keys.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'ssh', 'test-remote-keys.mjs'), path.join(PKG, 'core', 'ssh', 'test-remote-keys.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'sync', 'test-sync-daemon-hint.mjs'), path.join(PKG, 'core', 'sync', 'test-sync-daemon-hint.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'sync', 'test-sync-daemon-relay.mjs'), path.join(PKG, 'core', 'sync', 'test-sync-daemon-relay.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'experts'), path.join(PKG, 'core', 'experts'), { recursive: true });
+cpSync(path.join(ROOT, 'packages', 'core', 'taskcard', 'stage.mjs'), path.join(PKG, 'core', 'taskcard', 'stage.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'taskcard', 'test-stage.mjs'), path.join(PKG, 'core', 'taskcard', 'test-stage.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'taskcard', 'test-report.mjs'), path.join(PKG, 'core', 'taskcard', 'test-report.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'memory', 'memory-log.mjs'), path.join(PKG, 'core', 'memory', 'memory-log.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'memory', 'memory-index.mjs'), path.join(PKG, 'core', 'memory', 'memory-index.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'memory', 'memory-search.mjs'), path.join(PKG, 'core', 'memory', 'memory-search.mjs'));
@@ -89,12 +124,15 @@ if (existsSync(ptyDir)) {
 mkdirSync(path.join(PKG, 'core', 'a2a'), { recursive: true });
 cpSync(path.join(ROOT, 'packages', 'core', 'a2a'), path.join(PKG, 'core', 'a2a'), { recursive: true });
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'enable-a2a.ps1'), path.join(PKG, 'core', 'enable-a2a.ps1'));
+cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'init-relay.ps1'), path.join(PKG, 'core', 'init-relay.ps1'));
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'start-sync.bat'), path.join(PKG, 'core', 'start-sync.bat'));
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'start-agent.bat'), path.join(PKG, 'core', 'start-agent.bat'));
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'start-desktop.bat'), path.join(PKG, 'core', 'start-desktop.bat'));
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'start-panel.bat'), path.join(PKG, 'core', 'start-panel.bat'));
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'start-bridge.bat'), path.join(PKG, 'core', 'start-bridge.bat'));
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'enable-ssh.ps1'), path.join(PKG, 'core', 'enable-ssh.ps1'));
+cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'doctor.mjs'), path.join(PKG, 'core', 'setup', 'doctor.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'doctor.bat'), path.join(BUILD, 'MMCAS-doctor.bat'));
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'update-ssh-command.mjs'), path.join(PKG, 'core', 'update-ssh-command.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'sshd_config.template'), path.join(PKG, 'core', 'sshd_config.template'));
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'fix-ssh.bat'), path.join(BUILD, 'fix-ssh.bat'));
@@ -105,13 +143,33 @@ cpSync(path.join(ROOT, 'packages', 'core', 'config', 'providers.example.yaml'), 
 cpSync(path.join(ROOT, 'packages', 'guide'), path.join(PKG, 'guide'), { recursive: true });
 cpSync(path.join(ROOT, 'packages', 'reviewer'), path.join(PKG, 'reviewer'), { recursive: true });
 // 角色人格文件（write-config 写入 dsh profile persona）
-cpSync(path.join(ROOT, 'packages', ROLE, 'role.md'), path.join(PKG, 'core', 'role.md'));
-// 角色 skills（write-config 拷入 <DSH_HOME>/skills/，dsh-skill-filesystem rank 400）
-if (existsSync(path.join(ROOT, 'packages', ROLE, 'skills'))) {
-  cpSync(path.join(ROOT, 'packages', ROLE, 'skills'), path.join(PKG, 'core', 'skills'), { recursive: true });
+if (ROLE === 'unified') {
+  const rolesRoot = path.join(PKG, 'core', 'roles');
+  for (const role of ['modeler', 'coder', 'writer']) {
+    const dir = path.join(rolesRoot, role);
+    mkdirSync(dir, { recursive: true });
+    cpSync(path.join(ROOT, 'packages', role, 'role.md'), path.join(dir, 'role.md'));
+    if (existsSync(path.join(ROOT, 'packages', role, 'override.md'))) {
+      cpSync(path.join(ROOT, 'packages', role, 'override.md'), path.join(dir, 'override.md'));
+    }
+    if (existsSync(path.join(ROOT, 'packages', role, 'skills'))) {
+      cpSync(path.join(ROOT, 'packages', role, 'skills'), path.join(dir, 'skills'), { recursive: true });
+    }
+  }
+  cpSync(path.join(ROOT, 'packages', 'modeler', 'role.md'), path.join(PKG, 'core', 'role.md'));
+  cpSync(path.join(ROOT, 'packages', 'modeler', 'skills'), path.join(PKG, 'core', 'skills'), { recursive: true });
+  if (existsSync(path.join(ROOT, 'packages', 'common', 'skills'))) {
+    cpSync(path.join(ROOT, 'packages', 'common', 'skills'), path.join(PKG, 'core', 'common-skills'), { recursive: true });
+  }
+} else {
+  cpSync(path.join(ROOT, 'packages', ROLE, 'role.md'), path.join(PKG, 'core', 'role.md'));
+  // 角色 skills（write-config 拷入 <DSH_HOME>/skills/，dsh-skill-filesystem rank 400）
+  if (existsSync(path.join(ROOT, 'packages', ROLE, 'skills'))) {
+    cpSync(path.join(ROOT, 'packages', ROLE, 'skills'), path.join(PKG, 'core', 'skills'), { recursive: true });
+  }
 }
-// 共享 skills（仅 modeler 包；write-config 写入工作区仓 .dsh/skills/，git 同步三端）
-if (ROLE === 'modeler' && existsSync(path.join(ROOT, 'packages', 'common', 'skills'))) {
+// 共享 skills（仅 modeler / unified；write-config 写入工作区仓 .dsh/skills/，git 同步三端）
+if ((ROLE === 'modeler' || ROLE === 'unified') && existsSync(path.join(ROOT, 'packages', 'common', 'skills'))) {
   cpSync(path.join(ROOT, 'packages', 'common', 'skills'), path.join(PKG, 'core', 'common-skills'), { recursive: true });
 }
 // dsh 内嵌面板插件（整包拷贝，write-config 挂载进 web profile）
@@ -125,6 +183,7 @@ cpSync(path.join(ROOT, 'packages', 'core', 'notices'), path.join(PKG, 'core', 'n
 cpSync(path.join(ROOT, 'packages', 'core', 'sync', 'test-sync-daemon-detector.mjs'), path.join(PKG, 'core', 'sync', 'test-sync-daemon-detector.mjs'));
 cpSync(path.join(ROOT, 'packages', 'core', 'sync', 'test-sync-daemon-guard.ps1'), path.join(PKG, 'core', 'sync', 'test-sync-daemon-guard.ps1'));
 cpSync(path.join(ROOT, 'packages', 'core', 'taskcard', 'test-taskcard.mjs'), path.join(PKG, 'core', 'taskcard', 'test-taskcard.mjs'));
+cpSync(path.join(ROOT, 'packages', 'core', 'taskcard', 'test-taskcard-v5.mjs'), path.join(PKG, 'core', 'taskcard', 'test-taskcard-v5.mjs'));
 // v1.2：包内容复查脚本（收包后自检；配合 T6.4 装包演练）
 cpSync(path.join(ROOT, 'scripts', 'audit-recheck.sh'), path.join(BUILD, 'MMCAS-audit-recheck.sh'));
 
@@ -135,25 +194,29 @@ writeFileSync(path.join(BUILD, 'setup.bat'), setup);
 cpSync(path.join(ROOT, 'packages', 'core', 'setup', 'diagnose.bat'), path.join(BUILD, 'MMCAS-diagnose.bat'));
 
 // 5. 凭证注入（本地读取，绝不落开发仓）
+const A2A_ROLES = ['modeler', 'coder', 'writer', 'guide', 'reviewer'];
 const a2aTokensFile = path.join(LOCAL, 'a2a-tokens.json');
 let a2aTokens = {};
 try {
   if (existsSync(a2aTokensFile)) {
     const raw = JSON.parse(readFileSync(a2aTokensFile, 'utf8'));
-    for (const role of ['modeler', 'coder', 'writer']) {
+    for (const role of A2A_ROLES) {
       if (raw && typeof raw[role] === 'string' && raw[role].trim()) a2aTokens[role] = raw[role].trim();
     }
   }
 } catch {}
-for (const role of ['modeler', 'coder', 'writer']) {
+for (const role of A2A_ROLES) {
   if (!a2aTokens[role]) a2aTokens[role] = randomBytes(32).toString('base64url');
 }
 mkdirSync(LOCAL, { recursive: true });
 writeFileSync(a2aTokensFile, JSON.stringify(a2aTokens, null, 2) + '\n');
-writeFileSync(path.join(PKG, 'secrets', 'a2a-tokens.json'), JSON.stringify(a2aTokens, null, 2) + '\n');
-writeFileSync(path.join(PKG, 'secrets', 'a2a-token.txt'), a2aTokens[ROLE] + '\n');
+// v1.8.1：非 unified 包只带本角色 token；unified 包不内置任何角色 token。
+// 跨端认证改由 members.json 的 per-device token 哈希完成（旧 a2a-tokens.json 仍兼容）。
+const packageTokens = ROLE === 'unified' ? {} : { [ROLE]: a2aTokens[ROLE] };
+writeFileSync(path.join(PKG, 'secrets', 'a2a-tokens.json'), JSON.stringify(packageTokens, null, 2) + '\n');
+if (ROLE !== 'unified') writeFileSync(path.join(PKG, 'secrets', 'a2a-token.txt'), a2aTokens[ROLE] + '\n');
 console.log('[mmcas] 已生成/更新每角色 A2A token:', a2aTokensFile);
-if (ROLE !== 'modeler') {
+if (ROLE !== 'modeler' && ROLE !== 'unified') {
   const keys = JSON.parse(readFileSync(path.join(LOCAL, 'tailscale-authkeys.json'), 'utf8'));
   const k = keys[`mmcas-${ROLE}`];
   if (!k) {
@@ -184,6 +247,19 @@ if (ROLE !== 'modeler') {
     console.warn('警告: 缺少 Master SSH 公钥（%LOCALAPPDATA%\\mmcas\\master-key\\mmcas-master.pub），Slave 将无法被 SSH 控制');
   }
 }
+
+// 5b. 每角色远程控制 key（私钥随角色包；公钥映射随包供 enable-ssh 注入）
+const remoteKey = path.join(LOCAL, 'remote-keys', ROLE, `mmcas-${ROLE}`);
+if (ROLE !== 'unified' && existsSync(remoteKey)) {
+  cpSync(remoteKey, path.join(PKG, 'secrets', 'remote-key'));
+  if (existsSync(remoteKey + '.pub')) cpSync(remoteKey + '.pub', path.join(PKG, 'secrets', 'remote-key.pub'));
+} else if (ROLE !== 'unified') {
+  console.warn(`警告: 缺少 ${ROLE} 远程控制私钥（%LOCALAPPDATA%\\mmcas\\remote-keys\\${ROLE}\\mmcas-${ROLE}）；队友将无法被远程控制`);
+} else {
+  console.log('[mmcas] unified 包不内置角色私钥；安装时选择角色后由用户/邀请包提供');
+}
+const remotePubs = path.join(LOCAL, 'remote-pubkeys.json');
+if (existsSync(remotePubs)) cpSync(remotePubs, path.join(PKG, 'secrets', 'remote-pubkeys.json'));
 
 // 6. 行尾与编码归一化（cmds 历史教训 2026-09-09：cmd 解析 UTF-8 中文 bat 会行缓冲错位 → 队友安装闪退）
 //    *.bat/*.cmd: CRLF + GBK(936)（cmd 原生代码页，中文输出可靠）
@@ -220,6 +296,15 @@ const r = spawnSync('powershell', ['-NoProfile', '-Command',
 if (r.status !== 0) {
   console.error('打包失败:', r.stderr);
   process.exit(1);
+}
+if (!existsSync(zip)) {
+  // PowerShell Compress-Archive 偶尔在杀软扫描时返回 0 但文件尚未落地；重试一次。
+  const retry = spawnSync('powershell', ['-NoProfile', '-Command',
+    `Compress-Archive -Force -Path '${BUILD}\\*' -DestinationPath '${zip}'`], { encoding: 'utf8' });
+  if (retry.status !== 0 || !existsSync(zip)) {
+    console.error('打包失败：zip 未生成', retry.stderr || '');
+    process.exit(1);
+  }
 }
 console.log('打包完成:', zip);
 

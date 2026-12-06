@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 B="http://localhost:9377"
 TOKEN=$(grep -o 'token=[^ ]*' "$ROOT/logs/dsh-master.log" | tail -1)
 echo "=== /api/state role 字段 ==="
-curl -s -m 5 "http://127.0.0.1:3210/api/state" | python -c "import json,sys; j=json.load(sys.stdin); print('role =', j.get('role'))"
+curl -s -m 5 "http://127.0.0.1:3080/mmcas/api/state" | python -c "import json,sys; j=json.load(sys.stdin); print('role =', j.get('role'))"
 T=$(cygpath -m "$(mktemp -d)")
 TAB=$(curl -s -m 20 -X POST "$B/tabs" -H "Content-Type: application/json" -d "{\"userId\":\"devrole\",\"sessionKey\":\"r\",\"url\":\"http://127.0.0.1:3199/?$TOKEN\"}")
 TABID=$(echo "$TAB" | grep -o '"tabId":"[^"]*"' | head -1 | sed 's/.*"tabId":"//;s/"//')

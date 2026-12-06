@@ -31,7 +31,7 @@ function writeState(file, state) {
 
 export function createExpertStore(file) {
   return {
-    start({ mode, dimension, requester, model }) {
+    start({ mode, dimension, requester, model, cardId, trigger, permissionMode }) {
       const state = readState(file);
       const job = {
         id: jobId(),
@@ -39,10 +39,16 @@ export function createExpertStore(file) {
         dimension,
         requester: requester || '',
         model: model || '',
+        cardId: cardId || '',
+        trigger: trigger || '',
+        permissionMode: permissionMode || 'workspace-write',
         status: 'running',
         startedAt: now(),
         endedAt: null,
         reportPath: null,
+        sandbox: null,
+        sessionId: null,
+        usage: null,
         elapsedS: null,
         estFee: null,
         error: null,
@@ -58,6 +64,10 @@ export function createExpertStore(file) {
       job.status = result.ok ? 'ready' : 'failed';
       job.endedAt = now();
       job.reportPath = result.reportPath || null;
+      job.sandbox = result.sandbox || null;
+      job.sessionId = result.sessionId || null;
+      job.permissionMode = result.permissionMode || job.permissionMode || 'workspace-write';
+      job.usage = result.usage || null;
       job.elapsedS = result.elapsedS ?? null;
       job.estFee = result.estFee ?? null;
       job.error = result.ok ? null : (result.error || 'failed');

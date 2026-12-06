@@ -1,4 +1,6 @@
 # @mmcas/dsh-panel bundle patch（默认 config；每机 workspaceDir 由 profile 级 patch 覆盖）
+# 面板管理 API 挂在 DSH Web Server 的同源 /mmcas，不再需要 mmcas-panel.port；
+# A2A 仍由 a2aPort（默认 19400）单独监听，并由 MMCAS-doctor 检查占用。
 - insert:
     - id: mmcas-panel
       name: '@mmcas/dsh-panel'

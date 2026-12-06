@@ -1,6 +1,6 @@
-# 演示用 Slave patch 模板（dsh 0.2.1 适配版）：使用前把 {WORKSPACE} / {CORE} 替换为实际路径。
+# 演示用 Slave patch 模板（dsh 0.2.x 适配版）：使用前把 {WORKSPACE} / {CORE} 替换为实际路径。
 # 用法：同机第二实例 `dsh --profile mmcas-modeler --patch slave-demo-patch.yml --no-open`
-#（web 端口 3200、面板数据端 3211；与主实例 3199/3210 并存）。
+# 面板走各自的 DSH 同源 /mmcas，不再需要面板端口；仅 A2A 19400 需要区分。
 # 0.2.x：agent 平面（工具/人格/压缩）随 preset-standard 覆盖（persona = coder Role）；
 # 旧的 host 层逐条启用行（subagent/工具/压缩）已删除——由 preset 接管。
 

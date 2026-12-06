@@ -33,7 +33,32 @@ if ($kp) {
     Write-Output '  Master 公钥已存在'
   }
 } else {
-  Write-Output '  WARN: 包内缺 master.pub，Master 无法 SSH 控制'
+  Write-Output '  WARN: 包内无 master.pub，Master 无法 SSH 控制'
+}
+# 2a. 每角色远程控制公钥（remote-pubkeys.json；公钥无敏感）
+$rp = "$PSScriptRoot\..\secrets\remote-pubkeys.json"
+if (Test-Path $rp) {
+  try {
+    $map = Get-Content $rp -Raw | ConvertFrom-Json
+    $authFile = "$env:ProgramData\ssh\administrators_authorized_keys"
+    $content = if (Test-Path $authFile) { Get-Content $authFile -Raw -ErrorAction SilentlyContinue } else { '' }
+    $added = 0
+    foreach ($prop in $map.PSObject.Properties) {
+      $pub = [string]$prop.Value
+      if (-not $pub) { continue }
+      $parts = $pub -split '\s+'
+      if ($parts.Length -lt 2) { continue }
+      $keyBody = $parts[0] + ' ' + $parts[1]
+      if ($content -and $content.Contains($keyBody)) { continue }
+      Add-Content -Path $authFile -Value "# mmcas-remote $($prop.Name)"
+      Add-Content -Path $authFile -Value $pub
+      $content += "`n$pub"
+      $added++
+    }
+    Write-Output "  remote pubkeys 已注入（$added）"
+  } catch {
+    Write-Output '  WARN: remote-pubkeys.json 注入失败'
+  }
 }
 # 2b. 密钥文件权限修正（Win32-OpenSSH 严格检查：仅 Administrators/SYSTEM 可写，否则拒绝读取密钥）
 & icacls "$env:ProgramData\ssh\administrators_authorized_keys" /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" 2>$null | Out-Null

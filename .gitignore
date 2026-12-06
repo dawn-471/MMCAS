@@ -15,6 +15,7 @@ sync.config.json
 *.key
 
 # 运行期凭据与状态（打包/本机生成，可能含 token、会话内容或命令记录，严禁入仓）
+workspace/
 secrets/
 **/secrets/
 pkg/

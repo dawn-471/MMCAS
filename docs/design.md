@@ -1,17 +1,18 @@
-# MMCAS 设计文档 v1.6
+# MMCAS 设计文档 v1.8.1
 
 > Mathematical Modeling Competition Assistance System（数学建模竞赛辅助系统）
-> 2026-09-08 初稿 / v1.1 开工修订 / v1.2 赛后实战修订 / v1.3 dsh 0.2.1 适配 / v1.4 向量记忆检索 / v1.5 A2A 直连与 WebTTY / v1.6 Guide / Reviewer。
-> 状态：v1.0 全链路内测与开源发布完成；v1.2「实战修订」完成；v1.3.0 dsh 0.2.1（CLI + 桌面端）适配已发布；v1.4 向量记忆检索、v1.5 A2A 直连 MVP / WebTTY、v1.6 Guide / Reviewer 专家双角色随 v1.6.0 发布（2026-11-05，tag `v1.6.0`）；实机 Tailnet 演练与专家模型费用标定待完成。
+> 2026-09-08 初稿 / v1.1 开工修订 / v1.2 赛后实战修订 / v1.3 dsh 0.2.1 适配 / v1.4 向量记忆检索 / v1.5 A2A 直连与 WebTTY / v1.6 Guide / Reviewer / v1.7 平权与可靠性 / v1.8 产品化 / v1.8.1 缺口收口。
+> 状态：v1.0–v1.6.0 已发布；v1.7/v1.8 代码完成；v1.8.1 正在补齐审计缺口（见 §26），真实环境验收记录见 `docs/v1.8-acceptance.md`。
+> v1.7 起 `Master` 术语拆分为 `captain`（赛前选定的裁决/预算权威）与 `modeler`（建模手角色）；旧章节中的 Master 按 legacy captain 理解，v1.7 M0 平权模型见 §20。
 
 ## 0. 项目定位
 
 三人小队协同系统。每个成员 = 1 个 Agent（dsh profile）+ 1 个人类，人类随时可干预。
-角色：建模手（Master）、编程手、论文手。三名成员异地协作、网络环境各异。
+角色：建模手（Modeler）、编程手、论文手。三名成员异地协作、网络环境各异。队长（`captain`）赛前选定，可为任意角色，只负责裁决、专家预算与兜底；`equal` 模式下三角色能力平权，`legacy` 模式保留 v1.6 的 modeler-only 行为（见 §20）。
 参考 AutoMM，但 MMCAS 是多人、多 agent、人类在环；复用其思路，不复用其单机全自动假设。
 
 设备（示例）：
-- 建模手（Master）：台式机（含独立显卡）
+- 建模手（Modeler）：台式机（含独立显卡）
 - 编程手：高性能台式机（算力最强，含独立显卡）
 - 论文手：办公笔记本
 
@@ -27,6 +28,8 @@
 - （v1.2）**会话按任务生命周期管理**：新卡开新会话接取、打回回原会话续做（见 §12）。
 - （v1.2）跨端治理走**文件消息层**（notices，随 git 同步）；必须即时打断的事项用 steer 投递（见 §13）。
 - （v1.2）**独立审计专家实例**：本地桥接较强专家模型，一键对数学/代码/论文三维度出具第三方审计（见 §14）。
+- （v1.7 M0）**角色平权与 captain**：`team.json` 记录 repo / Tailscale / captain / deputy / permissions / experts；`equal` 模式三角色可建卡、派发、远程控制、发起专家；`legacy` 模式保持 v1.6 行为（见 §20）。
+- （v1.7 M0）**新卡号角色前缀**：`T-M001 / T-C001 / T-W001`；旧 `T-001` 继续兼容；`createdBy` 记录创建者。
 
 ## 2. 传输层分工
 
@@ -115,16 +118,17 @@ git 保底：冲突永不静默丢失，冲突文件由人类裁决。
 
 **部署状态（内测）**：tailnet 与 ACL v1 已落地（三 tag + Master→Slave 全端口 + 互控开；关闭互控 = 删两条互通规则重新提交）；成员设备经预授权 key 接入（带过期与 tag 约束）。
 
-## 5. 三包结构与零注册安装
+## 5. 包结构与零注册安装（v1.8.1 推荐 unified 单包）
 
 ### 5.1 包结构（开发仓 packages/ 下）
 
 - `packages/core`（共享）：同步守护、provider 管理、任务卡插件、**记忆文件流与向量检索（v1.4）**、**A2A 直连（v1.5）**、SSH 工具、**审计工具链（v1.2）**、**notices CLI（v1.2）**。
 - role 层（互不相同）：role.md（人格；装机时注入 dsh——0.2.x 起 = system-prompt.personaPrefix + preset-standard persona 覆盖）、skills/、tools 白名单、模型配置。
-  - `packages/modeler`（Master）：数学建模知识库、文献、建模方法论。
+  - `packages/modeler`（Modeler）：数学建模知识库、文献、建模方法论。
   - `packages/coder`：数值计算、优化求解、并行/长任务队列、可视化。
   - `packages/writer`：论文写作、图表规范、排版。
 - 专家层（非执行，v1.6）：`packages/guide`（Guide：方向/模型/实现路线）、`packages/reviewer`（Reviewer：模型/代码漏洞审核）；共享 `packages/core/audit/audit-run.mjs`，不接任务卡、不执行工作。
+- **统一安装包（v1.8.1，推荐）**：`pack.mjs --role unified` 把三角色 role.md / skills / 专家包打入一份包；`setup.bat` 首次选角色，`write-config` 生成一个 profile 的三个 agent preset；后续可用设置中心切角色（新会话 + 重启）。`--role coder|writer|modeler` 旧三角色包继续兼容。
 
 ### 5.2 零注册原则
 
@@ -132,7 +136,7 @@ git 保底：冲突永不静默丢失，冲突文件由人类裁决。
 
 - **git**：PortableGit 便携版塞包（免安装）。仓库访问用部署者预生成的细粒度 PAT / deploy key（每队友一把、限单仓、可吊销），git author 署名各自角色。队友全程无感知。
 - **Tailscale**：部署者后台预生成 auth key（设过期时间 + tag），包内脚本 `tailscale up --authkey=tskey-<one-time-key>` 自动上线。设备归入部署者 tailnet；ACL 即互控开关，写死 Slave 不可 SSH Master。
-- **运行环境**：Node 便携 + pnpm + dsh（版本锁定 0.2.1-rc.3）+ uv（Windows 单文件），全部随包（vendor 四件套）。
+- **运行环境**：Node 便携 + pnpm + uv（Windows 单文件）随包；**官方 DSH 由用户自行安装**，MMCAS 只提供插件，setup 检测 `>=0.2.1-rc.3 <0.3.0`。
 - **API 多源**：见 §5.5。
 
 ### 5.3 分发与升级
@@ -140,7 +144,7 @@ git 保底：冲突永不静默丢失，冲突文件由人类裁决。
 - 首次交付：单个 zip → 网盘分享 / 群文件。
 - 升级：**工作区内容**由同步守护自动 git pull；**包本体**（脚本/插件）更新需重新分发 zip 或由 Master 远程替换（sync-daemon 只同步工作区仓，不含包源码）。
 - 运维：Master 经 Tailscale SSH 远程诊断修复（控制通道即运维通道）。
-- 版本纪律：三端 dsh 版本锁定 0.2.1-rc.3——**升级 dsh 时须重跑 poller / 压缩 / 面板回归**（预览期破坏性变更频繁；0.2.x 起 agent 平面迁至 agent preset，MMCAS 以同 id 覆盖 preset-standard 注入 Role）。
+- 版本纪律：DSH 由用户安装并保持官方更新；MMCAS 声明兼容范围 `>=0.2.1-rc.3 <0.3.0`。**用户升级 DSH 后先运行 `MMCAS-doctor.bat`，再重跑 poller / 压缩 / 面板回归**（预览期破坏性变更频繁；0.2.x 起 agent 平面迁至 agent preset，MMCAS 以同 id 覆盖 preset-standard 注入 Role）。
 
 ### 5.4 设备确认
 
@@ -192,8 +196,8 @@ default: deepseek
 
 ### 5.6 桌面端（dsh Electron）
 
-- 官方桌面端运行时自带 dsh（0.2.1-rc.3），profile 固定为 `profiles/desktop`，页面 origin 为 `dsh-app://app`，宿主端口为随机（`--port 0`）。
-- MMCAS 的 `write-config` 在 MMCAS 独立 `DSH_HOME` 下生成 `profiles/desktop`，并把 `mmcas-panel.port` 固定为 19398；桌面端必须通过 `MMCAS-Desktop` / `start-desktop.bat` 启动（设置 `DSH_HOME=%LOCALAPPDATA%\mmcas\dsh-home`）。
+- 官方桌面端运行时自带其官方 DSH（版本随用户安装/更新），profile 固定为 `profiles/desktop`，页面 origin 为 `dsh-app://app`，宿主端口为随机（`--port 0`）。
+- MMCAS 的 `write-config` 在 MMCAS 独立 `DSH_HOME` 下生成 `profiles/desktop`，并让面板走同源 `/mmcas`；桌面端必须通过 `MMCAS-Desktop` / `start-desktop.bat` 启动（设置 `DSH_HOME=%LOCALAPPDATA%\mmcas\dsh-home`）。
 - 不要用 `dsh --profile desktop` / `dsh plugin --profile desktop` 管理该 profile：0.2.1 起 CLI 明确拒绝，profile 由 Electron 独占管理。
 - 若桌面端已在运行，先完全退出再启动，避免沿用默认 `~/.dsh` 或旧 profile。
 
@@ -207,9 +211,9 @@ default: deepseek
 
 ## 7. 总控面板（v6 = dsh 内嵌插件 @mmcas/dsh-panel，合并版）
 
-- 定位：dsh 侧栏内嵌抽屉，**不是独立服务**；数据走 host 插件回环 HTTP（web：127.0.0.1:3210，端口可配，web 端口 +11 约定；桌面端：固定 19398，dsh-app:// 无端口）。
-- **按钮（三端一致）**：总控 / 任务看板 / 共享记忆（v1.4 含搜索）/ **审核室**（v1.6）/ **指导室**（v1.6，仅 Master）。
-- **总控抽屉**：同步水位 + 成员设备 + **上下文水位**（v1.2）+ **消息区（A2A / notices）**（v1.5）+ 环境同步区 + 操控门户（仅 Master）。
+- 定位：dsh 侧栏内嵌抽屉，**不是独立服务**；数据走 DSH Web Server 同源 `/mmcas` 路由（web 与 `dsh-app://` 桌面端一致，无独立 UI 端口）。
+- **按钮（三端一致）**：总控 / 任务看板 / 共享记忆（v1.4 含搜索）/ **审核室**（v1.6）/ **指导室**（v1.6；legacy 默认 modeler，equal 全员，captain 确认预算）。
+- **总控抽屉**：同步水位 + 成员设备 + **上下文水位**（v1.2）+ **消息区（A2A / notices）**（v1.5）+ 环境同步区 + 操控门户（legacy 仅 modeler；equal 全员 + 目标确认）。
 - **任务看板**：三列板（priority 排序）+ 新建/编辑/详情（DAG 门控 + 权限护栏）+ **30s 自动 git 同步**（fetch → 落后则 merge（快进优先）→ 领先则 push；单飞——定时器与 HTTP 共用一次同步；默认不 add/commit 以免与守护抢锁；冲突/失败显式上报）+「刷新」「立即同步」按钮 + WIP 计数显示（限制可配，默认不限）。
 - **调度核心（自动接取 v2，进主线）**：
   - autoClaim：轮询器按规则**自动认领**（todo→doing 写盘）+ 向目标会话注入接取报文（"已自动接取…不要重复认领"）；`autoClaim` 可回退为"只提醒不翻牌"。
@@ -218,9 +222,9 @@ default: deepseek
   - **单例锁**（v1.2）：多实例共用状态目录时，第二实例自动禁用 autoClaim 并在 `/api/state` 显性上报（防重复派发）。
   - 派发前**二次读卡**（只认文件最末状态，防重编号/打回后的过期快照派发）+ 复核"非 doing 且无活跃 claim"；目标会话**排除已处理该卡的会话**（card→session 映射参与去重）。
 - **上下文水位**：`/api/state` 暴露 token-meter 读数（各端最近会话），接近阈值警示（§12.4）。
-- **审核室 / 指导室**（v1.6）：审核室审 model/code；指导室仅 Master（direction/model/code）；报告 + 通知（§14 / §18）。
-- 既述能力：记忆浏览 ✅、设备状态 ✅、provider 切换 UI ✗（用 CLI 切换器，UI 后置）、权限审批 UI ✗、SSH 控制台 ✅（Master 操控门户 /api/exec + v1.5 WebTTY，PTY/pipes）。
-- 工程约束（多实例并存）：host 数据服务端口必须可配 + EADDRINUSE 防御；client 端 API base 从页面端口推导（3199→3210、3200→3211，其余一律 3210；桌面端 dsh-app:// 固定 19398）；演示/对比用 `--patch` 双实例（同 id 覆盖整份 config，须写全字段）。
+- **审核室 / 指导室**（v1.6）：审核室审 model/code；指导室 legacy 仅 modeler、equal 全员（direction/model/code）；报告 + 通知（§14 / §18）。
+- 既述能力：记忆浏览 ✅、设备状态 ✅、provider 切换 UI ✅（设置中心 Models，v1.8.1）、远程控制目标批准/lease UI ✅、通用权限审批 UI ✗、SSH 控制台 ✅（管理门户 /api/exec + v1.5 WebTTY，PTY/pipes；legacy 仅 modeler，equal 全员 + 确认）。
+- 工程约束（多实例并存）：host 管理 API 挂在 DSH Web Server 同源 `/mmcas`，不占独立端口；A2A 固定 19400 并由 doctor 检查占用；演示/对比用 `--patch` 双实例（同 id 覆盖整份 config，须写全字段）。
 
 ## 8. AutoMM 复用清单
 
@@ -255,8 +259,8 @@ default: deepseek
 
 ### v1.3 dsh 0.2.1 适配（已完成，2026-10-29）
 
-- **CLI + 桌面端**：适配 dsh 0.2.1-rc.3；桌面端使用独立 `DSH_HOME`、`MMCAS-Desktop` 启动器与面板端口 19398。
-- **profile 合并**：`write-config` / `switch-provider` / `install-bridge` 按条合并 `cordis.patch.yml`，保留 dsh 设置、插件与自定义 panel 端口。
+- **CLI + 桌面端**：适配 dsh 0.2.1-rc.3；桌面端使用独立 `DSH_HOME`、`MMCAS-Desktop` 启动器与面板同源 /mmcas。
+- **profile 合并**：`write-config` / `switch-provider` / `install-bridge` 按条合并 `cordis.patch.yml`，保留 dsh 设置、插件与已有 panel 配置。
 - **preset 同步**：standard preset 加入 `time-context` / `tool-schedule`，移除 `backgroundMode` / `tool-ralph` / 旧 subagent 行。
 - **Reviewer 迁移**：审核室配置落到 MMCAS 自有 `reviewer.json`，旧 `settings.yaml` / `.imported` 只读兼容。
 - **稳定性**：冷会话 `prompt` signal、目标会话活跃度、审计报告唯一文件名、credentials `refs`、New Session 本地化匹配。
@@ -275,15 +279,15 @@ default: deepseek
 - **鉴权**：每角色 token（`<MMCAS_HOME>/a2a-tokens.json`；单 token / 环境变量回退）+ Tailscale ACL；token→from 与 IP→role 双校验。
 - **投递**：面板宿主内 A2A 服务收到消息后复用 `injectToSession`（urgent/stop=steer，其余 queue）；失败/离线自动回落 `notices/`。
 - **入口**：`a2a.mjs send/ping/status/peers/config`；面板总控 A2A 状态 + 消息发送（优先 A2A，失败回落）。
-- **桌面端**：A2A 随面板宿主启动，token 路径与端口一致；面板数据端仍为 19398，A2A 19400。
+- **桌面端**：A2A 随面板宿主启动，token 路径与端口一致；面板走同源 `/mmcas`，A2A 19400。
 - **回归**：57 项 A2A 测试（核心 22 / 适配 10 / 面板 13 / CLI 12）；实机 tailnet 演练与 token 轮换/吊销入口待 M2。
 
 ### v1.6 专家双角色 Guide / Reviewer（已落地，2026-11-04）
 
 - **角色包**：`packages/guide`（方向/模型/实现路线）与 `packages/reviewer`（模型/代码审核）；B-Audit 审计提示词与“更好数学模型”思路迁入系统。
 - **共享运行器**：`audit-run.mjs --mode reviewer|guide`；独立 `reviewer.json` / `guide.json`；报告 `audit/` / `guidance/`。
-- **边界**：Guide 仅 Master 发起、只给方向与路线；Reviewer 只审数学建模内容（model/code），不评写作；两者都不接任务卡、不执行。
-- **面板**：审核室（全员）+ 指导室（仅 Master）；配置、状态、预算确认、报告与通知。
+- **边界**：Guide legacy 默认 modeler 发起、equal 全员，只给方向与路线；Reviewer 只审数学建模内容（model/code），不评写作；两者都不接任务卡、不执行。
+- **面板**：审核室（全员）+ 指导室（legacy 仅 modeler，equal 全员；预算由 captain 确认）；配置、状态、报告与通知。
 - **回归**：Guide 9 + 面板 Guide 7；Reviewer 16 项回归通过。
 
 ### v1.2 实战修订（已完成，2026-09-16 发布）
@@ -301,7 +305,7 @@ default: deepseek
 
 - 远端仓库平台：**已定 GitHub 私有仓**（git 走 ssh.github.com:443）。仓库地址配置在 `%LOCALAPPDATA%\mmcas\workspace-repo.txt`（pack 时写入包内 config/），**不硬编码在脚本里**；Gitee 仅作网络不稳时的备选。
 - 人类沟通渠道：即时通讯工具（系统不接管）。
-- 待观察：dsh 预览期变动（锁定 0.2.1-rc.3，升级时重跑 poller/压缩/面板回归）；极端单卡上下文（压缩之外由水位守门 + 交接纪律兜底）；notices 常态时延（秒级～分钟级，紧急走 steer）。
+- 待观察：dsh 预览期变动（官方安装由用户更新；MMCAS 声明 `>=0.2.1-rc.3 <0.3.0`，升级后先跑 doctor 再重跑 poller/压缩/面板回归）；极端单卡上下文（压缩之外由水位守门 + 交接纪律兜底）；notices 常态时延（秒级～分钟级，紧急走 steer）。
 - 上游反馈包（不与本仓混）：dsh 沙箱子进程间歇 `Access is denied` / 管道不可用（实战高频痛点，样本可提取）；单独整理。
 
 ## 11. 隐私与开源纪律
@@ -310,7 +314,7 @@ default: deepseek
 - **凭证零入库**：所有 key/token 只存在于本地配置文件（.gitignore 覆盖）或环境变量；代码只读配置，仓库永远只有 `*.example` 占位。开源 = 零改动。
 - **暴露面登记**：所有涉及凭证的位置、性质、开源前处理方式统一登记于 `docs/secrets-registry.md`，新增凭证渠道必须先登记。
 - **开源路线**：完成且运行良好后开源到 GitHub；开源前执行：脱敏 docs（人员/设备/地点）、清 git 历史中的敏感信息（如有）、README 只写功能与差异。
-- **发布状态**：v1.2.0、v1.3.0、v1.6.0 已开源（MIT）；v1.6.0 tag 汇总 v1.4 向量记忆检索、v1.5 A2A MVP / WebTTY、v1.6 Guide / Reviewer（本地回归通过，实机演练/费用标定待完成）。后续修订按 Milestone 推进，每次发布重复上述检查。
+- **发布状态**：v1.2.0、v1.3.0、v1.6.0 已开源（MIT）；v1.6.0 tag 汇总 v1.4 向量记忆检索、v1.5 A2A MVP / WebTTY、v1.6 Guide / Reviewer（本地回归通过，实机演练待完成；费用标定不作为验收项）。后续修订按 Milestone 推进，每次发布重复上述检查。
 
 ## 12. 会话生命周期与上下文（v1.2）
 
@@ -359,7 +363,7 @@ dsh 自带压缩三件套（`compaction-basic` + `command-compact` + `tool-resul
 
 `kind=stop` + scope（单卡 / 方向=卡集合 / 整线）；投递走 steer 即时打断。收到方纪律：**立即停手** → 涉及卡打回或标注"已停" → 回执说明停在哪一步。Modeler 侧面板在卡详情提供"停止该方向"快捷入口。
 
-### 13.3 回程卡（成员 → Master 的问题通道）
+### 13.3 回程卡（成员 → captain 的问题通道；legacy 为 modeler）
 
 - coder/writer 可创建**受限卡**：owner 强制=modeler、必填 `origin: coder|writer`、标题/说明/证据引用；护栏拒绝其他字段组合。
 - 面板"收件箱/待处置"过滤（Modeler 一键转正式卡或回复）。
@@ -459,7 +463,7 @@ node memory-index.mjs --workspace <ws> --stats [--stale-days N] [--json]
 ### 17.1 目标与边界
 
 - 目标：在 git / notices 文件通道之外，提供 Agent 间**实时消息**（询问/回复/任务转交/停止/裁决），降低跨端协作时延。
-- 边界：A2A 不是远程控制通道；SSH 仍只用于 Master→Slave 运维。A2A 只传消息，不执行命令。
+- 边界：A2A 不是远程控制通道；SSH 仍只用于运维（legacy 下 modeler→Slave；equal 下按能力位 + 目标确认）。A2A 只传消息，不执行命令。
 - 原则：零注册、Tailscale 组网、凭证不入仓、人类在环；A2A 不可用时必须自动回落 notices，不静默丢消息。
 
 ### 17.2 协议 v1
@@ -472,7 +476,7 @@ node memory-index.mjs --workspace <ws> --stats [--stale-days N] [--json]
 
 ### 17.3 传输、端口与发现
 
-- 传输：HTTP（`/a2a/v1/ping|status|messages`）；默认端口 **19400**，与 web 面板数据端（3210/3211）和桌面面板数据端（19398）分离。
+- 传输：HTTP（`/a2a/v1/ping|status|messages`）；默认端口 **19400**，与面板同源 `/mmcas` 分离。
 - 绑定：优先 Tailscale IPv4；不可用时回退 `127.0.0.1` 并在面板标注（仅本机）。`config.a2a.bind` 可覆盖。
 - 发现：`tailscale status --json` 中 `mmcas-<role>` 主机名 → role/IP；也支持 `config.a2a.peers` 固定映射（`{ip, port?, online?}`）用于离线/测试。主机名不符时必须在 `a2a.peers` 显式配置。
 - 桌面端：A2A 随面板宿主在 Electron 内启动，读取同一 `<MMCAS_HOME>/a2a-token.txt`，端口/防火墙规则与 CLI 端一致；`config.a2aPort` 由 `write-config` 同时写入 web/desktop profile。
@@ -481,6 +485,7 @@ node memory-index.mjs --workspace <ws> --stats [--stale-days N] [--json]
 
 - Tailscale ACL 负责网络层；应用层要求 `Authorization: Bearer <token>`，常量时间比较。
 - 每角色 token：`pack.mjs` 生成/复用 `<MMCAS_HOME>/a2a-tokens.json`（role→token），随包 `secrets/a2a-tokens.json`，`setup.bat` 复制到成员机；服务端按 token 识别发送方角色，并校验 `from` 一致；单 token 文件/`MMCAS_A2A_TOKEN` 作为回退。三端包须复用同一映射。CLI `a2a.mjs tokens list|rotate|revoke` 与面板总控按钮可轮换/吊销，轮换后自动重启本端 A2A；其他端需同步映射。
+- **per-device token（v1.8.1）**：`members.json` 只存设备 token 的 SHA-256 哈希；本机明文只放 `<MMCAS_HOME>/a2a-token.txt`；panel 启动/轮换发布哈希，服务端按 token→device→role 校验。非 unified 包只带本角色 token，unified 包不内置 token；旧 per-role 映射兼容一个版本。
 - IP→role 校验：服务端按发现结果拒绝 `from` 与来源 IP 不匹配的消息；未知 peer 不投递。
 - 速率限制：默认 120 条/分钟/IP；超出 429。日志不打印 token。
 - 防火墙：`enable-a2a.ps1` 创建入站规则，仅允许 `100.64.0.0/10` 访问 TCP 19400；Tailscale ACL 还需放行 Slave→Master 19400。
@@ -507,8 +512,8 @@ node a2a.mjs config
 
 ### 17.7 打包与运维
 
-- `pack.mjs`：复制 `packages/core/a2a/`、生成/复用每角色 token 映射 `a2a-tokens.json`、复制 `enable-a2a.ps1`。
-- `setup.bat`：调用 `enable-a2a.ps1`（Tailscale 网段 19400）并复制 token 映射到 `%LOCALAPPDATA%\mmcas\a2a-tokens.json`（单 token 回退）。
+- `pack.mjs`：复制 `packages/core/a2a/`；非 unified 包只写本角色 token，unified 包不内置 token（v1.8.1 per-device 哈希）；复制 `enable-a2a.ps1`。
+- `setup.bat`：调用 `enable-a2a.ps1`（Tailscale 网段 19400）并复制本角色 `a2a-token.txt` / 兼容映射到 `%LOCALAPPDATA%\mmcas\a2a-tokens.json`。
 - `write-config`：web/desktop profile 的 `mmcas-panel` 均写 `a2aPort`（默认 19400）。
 - `audit-recheck.sh`：校验 A2A 模块、测试、面板适配层、token 与防火墙脚本随包。
 - 默认未配置 token 时 A2A 关闭、notices 照常；不会因 A2A 缺失阻断协作。
@@ -516,7 +521,7 @@ node a2a.mjs config
 ### 17.8 当前状态与后续
 
 - 已落地：协议/发现/服务端/客户端/CLI、面板状态与发送、通知回落、桌面端、打包/token/防火墙、57 项测试。
-- 待办（M2/M3）：背压/消息分片/队列上限、实机 tailnet 三端演练；WebTTY（PTY/pipes）与记忆归档已落地（§19）；角色技能/审计维度收敛见 §18。
+- v1.8.1：接收背压/队列上限已落地（503 + Retry-After），消息分片明确不采纳（64KB 限制）；剩余实机 tailnet 三端演练。WebTTY（PTY/pipes）与记忆归档已落地（§19）。
 
 ## 18. 专家双角色：Guide / Reviewer（v1.6）
 
@@ -531,7 +536,7 @@ node a2a.mjs config
 
 参考 `deepseek-ai/dsh-superagent-prototype`（MIT，研究原型）的“少占用人类注意力”原则，落成四条约束：
 
-1. **只在被请求时运行**：Guide 仅 Master 显式发起；Reviewer 由三端显式发起。无自动巡检、无主动插话。
+1. **只在被请求时运行**：Guide legacy 默认 modeler 发起、equal 全员；Reviewer 由三端显式发起。v1.6 无自动巡检、无主动插话；v1.7 的常驻专家主动巡检见 docs/v1.7-superagent-alignment.md §3.7。
 2. **一次请求 = 一个工作项**：每次运行有 id、维度、发起时间、材料快照、模型/配置、报告路径与 meta；本端串行执行，互不干扰。
 3. **报告即交付**：完成/失败/预算超限才发通知；正常运行不产生噪音。报告明确区分证据/推测/必须修正。
 4. **面板只显示需要人处理的事**：运行中、失败、待确认预算、最近报告；健康状态不占空间。
@@ -550,9 +555,9 @@ node a2a.mjs config
 
 ### 18.4 面板
 
-- Master 侧按钮：**审核室**（全员可见）与**指导室**（仅 Master，控制专家模型成本）。
+- 管理按钮：**审核室**（全员可见）与**指导室**（legacy 仅 modeler；equal 全员；captain 控制专家预算）。
 - 审核室：model/code 两个维度；配置 `reviewer.json`；报告 `audit/`。
-- 指导室：direction/model/code；配置 `guide.json`；报告 `guidance/`；显示预算阈值、桥健康、运行状态、最近结果与历史；完成后可一键「转候选任务卡」（todo，需 Master 确认/复核，不自动执行）。
+- 指导室：direction/model/code；配置 `guide.json`；报告 `guidance/`；显示预算阈值、桥健康、运行状态、最近结果与历史；完成后可一键「转候选任务卡」（todo，需 captain/人类确认，不自动执行）。
 - API：`POST /api/audit`、`GET /api/audit/status`、`GET|PUT /api/audit/config`；`POST /api/guide`、`GET /api/guide/status`、`GET|PUT /api/guide/config`。
 - 完成时向 modeler 写一条 notices 通知；不自动创建任务卡。
 
@@ -567,16 +572,16 @@ node a2a.mjs config
 ### 18.6 当前状态
 
 - 已落地：Guide/Reviewer 角色包、共享运行器、双层配置、面板两室、B-Audit 提示词迁入、Guide 三分支提示词、预算/脱敏/报告、工作项持久化（`experts-state.json` + 历史 + 重启中断标记）、Guide→候选任务卡、Guide 9 + 面板 7 + expert-state 8 项测试。
-- 待办：实机专家模型调用与费用标定；工作项重试队列（当前失败需重新发起）。
+- 待办：实机专家模型调用；read-only 真机验证；工作项重试队列（当前失败需重新发起）。不做费用标定。
 
 ## 19. WebTTY（v1.5 M3）
 
 ### 19.1 定位与边界
 
-- 面板内终端，仅 Master 可见/可用；用于远程诊断、查看日志、跑交互式命令，不必另开 SSH 客户端。
+- 面板内终端，用于远程诊断、查看日志、跑交互式命令；legacy 仅 modeler 可用，equal 全员可用，命令审计落本地。
 - 默认走**完整 PTY**：随包 `node-pty` 预编译（Windows ConPTY），支持 TAB、Ctrl+C、交互式程序与 ANSI 输出（面板侧剥离 ANSI 以 `<pre>` 展示）。
 - `node-pty` 缺失或 `config.terminal.pty=false` 时自动回退 **pipes 半交互**（持久 shell + stdin/stdout + 轮询），面板标注类型，不静默失败。
-- Slave 不开放入站终端；Master 侧仍受 Tailscale ACL 与人类操作约束。
+- 不开放入站终端；legacy 下仅 modeler 可用终端，equal 下全员可用，仍受 Tailscale ACL、目标确认与人类操作约束。
 
 ### 19.2 实现
 
@@ -590,5 +595,199 @@ node a2a.mjs config
 ### 19.3 打包与当前状态
 
 - `scripts/download-vendor.sh` 拉取 `@homebridge/node-pty-prebuilt-multiarch@0.15.0`；`pack.mjs` 复制到 `pkg/core/terminal/node-pty`（缺失时 WARN，终端回退 pipes）。
-- 已落地：Master-only 终端、完整 PTY + pipes 回退、持久 shell、轮询输出、命令审计、Slave 403、7 项面板测试。
+- 已落地：legacy modeler-only 终端、完整 PTY + pipes 回退、持久 shell、轮询输出、命令审计、7 项面板测试。
 - 待办（可选）：多终端标签、输出持久化/回放、终端尺寸调整、命令白名单/审批。
+
+## 20. v1.7 M0：角色平权与 captain
+
+> 目标：让 MMCAS 不依赖“队长必须是建模手”的假设；三角色能力对等，队长赛前选定；旧工作区保持 v1.6 行为。
+
+### 20.1 角色与权威分离
+
+- `role`：`modeler` / `coder` / `writer`，仍是卡 `owner` 的合法值。
+- `captain`：赛前在 `team.json` 选定的一名角色，只负责裁决、专家预算/模式确认与冲突兜底，不阻断日常建卡/执行。
+- `deputy`：可选；captain 离线时接管裁决通知。
+- `guide` / `reviewer`：专家角色，不属于人类三角色，不可作为卡 `owner`（v1.7 M4 使用）。
+
+### 20.2 team.json
+
+工作区根 `team.json`（git 同步）：
+
+```json
+{
+  "version": 1,
+  "repo": "git@github.com:org/mmcas-workspace.git",
+  "tailscale": { "enabled": true },
+  "captain": "coder",
+  "deputy": "writer",
+  "permissions": { "mode": "equal" },
+  "experts": { "host": "coder", "mode": "observe" }
+}
+```
+
+- 缺失 `team.json` = legacy：`captain=modeler`、modeler-only 建卡/远程、专家关闭。
+- 存在但非法 = 工具与面板显式报错并拒绝写操作，不静默降级。
+- `permissions.mode`：`equal`（三角色平权）| `legacy`（v1.6 行为）。
+- 能力位：`createCard / backCard / changeAnyCard / deleteAnyCard / sendAnyPeer / remoteControl / terminal / manageTokens / requestGuide / manageExperts`；见 `packages/core/team/team.mjs`。
+
+### 20.3 卡号与作者
+
+- equal 模式：新卡按创建者前缀 `T-M001 / T-C001 / T-W001`，各前缀独立递增；三端并发建卡不撞号。
+- legacy 模式：沿用 `T-001` 全局递增。
+- 旧 `T-001` 在两种模式下都合法；deps、面板、poller、notices scope 同时接受两种格式。
+- `frontmatter.createdBy` 记录创建者；旧卡缺失时按 `owner` 推断。
+- 回程/问题卡：`origin` + `createdBy` = 提问角色；`owner` 默认 captain（legacy 固定 modeler）。
+
+### 20.4 权限与远程控制
+
+- 单写者不变：卡状态仅 owner 或 captain；报告由 owner 追加；其他人走批注/通知。
+- equal 模式：建卡、指派任意 owner、跨端派发、远程控制、终端、发起专家对所有角色开放。
+- legacy 模式：保留 v1.6 的 modeler-only 建卡/远程/终端/Guide，coder/writer 仅回程卡。
+- 远程控制：Tailscale ACL + 目标端确认（请求/批准/拒绝 + 15 分钟 lease）+ 审计；每角色 `remote-keys/<role>/mmcas-<role>`，`remote-keys.mjs init/install` 生成与注入；`execOnSlave` 无 lease 拒绝；A2A 远端请求/回复。
+- 队长裁决：`ruling` notice/A2A 推送到 captain 客户端；离线走 deputy/广播。
+
+### 20.5 M0 实现状态
+
+- `packages/core/team/team.mjs`：team 配置读取/校验/能力位/卡号/排序；CLI `init|show|validate`；`test-team.mjs` 35 项通过。
+- `packages/core/taskcard/taskcard.mjs` v5：`--as`、角色前缀卡号、`createdBy`、owner/captain 权限、任意角色回程卡；legacy 回归 30 项、equal 21 项通过。
+- `packages/dsh-panel-mmcas/lib/index.js`：读取 `team.json`，`/api/state` 暴露 `team/capabilities/teamValid/teamError`；建卡/回程卡/状态/owner 变更/终端/token/notices/Guide 接入能力位；`test-team-panel.mjs` 18 项通过。
+- `packages/dsh-panel-mmcas/lib/client.js`：按钮按 `capabilities` 显示；Board 支持 owner/captain 操作；Guide/Terminal 文案去 Master 化。
+- `specs/task-card.md` v5、三份 role.md、README/README.en、本文件同步。
+- `scripts/pack.mjs` 复制 `core/team/team.mjs` 与测试。
+
+### 20.6 待办
+
+- ~~赛前向导写入 `team.json`~~ 已提供 `team.mjs setup`（交互）与 `init`（非交互）；面板内向导仍可后续增强。
+- ~~每角色远程控制 SSH key 生成与分发；目标端确认/lease UX~~ 已落地（v1.7 M0/M5；三端实机验收见 v1.8 acceptance）。
+- ~~`audit-recheck.sh` 校验 team 模块与 v5 测试随包~~ 已接线。
+- 三端实机：equal 建卡/回程卡/captain 兜底/远程确认。
+
+## 21. v1.7 M1：结构化报告与派生阶段（核心已落地）
+
+### 21.1 报告行
+
+- 写在卡正文“进度记录”区末尾，append-only：
+  `- YYYY-MM-DD HH:MM [<role>|<state>] <正文>`。
+- 六态：`progress / waiting / ready / blocked / failed / dropped`；`answer` 用于回答 Attention。
+- `waiting` 必须带一个具体问题；一张卡同时最多一个未回答 Attention；回答行关闭当前 Attention。
+- 旧自由文本不匹配正则时忽略；解析失败降级，不阻塞。
+
+### 21.2 CLI
+
+```bash
+node {CORE}/taskcard/taskcard.mjs report tasks <id> --as <role> \
+  --state <progress|waiting|ready|blocked|failed|dropped|answer> \
+  [--question <问题>] [--evidence <证据>] [--note <说明>]
+```
+
+- 报告（非 answer）：owner 或 captain。
+- 回答：任意人类角色。
+- 卡已 done 时拒绝新报告，需先打回。
+
+### 21.3 派生阶段
+
+`packages/core/taskcard/stage.mjs` 只读派生，不写回卡面；优先级：
+
+`done → delivery-failed → awaiting-answer → blocked → failed → ready-unflipped → stalled → working → waiting-deps → queued → idle → unknown`
+
+- `stalled`：doing 且最后报告/更新时间超过 `stallMin`（默认 30 分钟）。
+- `ready-unflipped`：doing 且最新报告 ready（agent 说完成但卡未落 done）。
+- 面板 `/api/state` 的 cards 带 `stage/stageLabel/attention/needsPerson`，并汇总 `attention[]`；“总控”首屏只列需要人处理的卡。
+- 看板卡片显示阶段徽标。
+
+### 21.4 状态
+
+- 已落地：`stage.mjs`、`taskcard report`、面板 `/api/state` 阶段与 `attention[]`、总控“待你处理”、看板徽标、面板回答/报告按钮（复用 CLI 护栏）。
+- 测试：`test-stage.mjs` 22 + `test-report.mjs` 21 + `test-stage-panel.mjs` 7 + `test-report-panel.mjs` 10。
+- ~~待办：Attention 跨端 outbox~~ 已落地（v1.7 M3；owner 会话注入，测试见 `test-attention-outbox.mjs`）。
+
+## 22. v1.7 M2：持久派工与 outbox（核心已落地）
+
+### 22.1 Assignment
+
+- 文件：`<MMCAS_HOME>/<role>/assignments.json`；单写者；原子写；保留最近 200 条。
+- 状态：`pending → running → ended`；`outcome = done | rework | released | failed | interrupted`。
+- 规则：
+  - 同一卡创建新 assignment 时，旧 active 标 `released`。
+  - 注入失败 → `ended(failed)`；下一次派工复用同一 session（`poller.sessions`），不再产生孤儿会话。
+  - 打回/删除/完成 → `ended(rework|released|done)`。
+  - 启动时 `recoverInterrupted()`：running → interrupted。
+  - 迁移旧 `poller.claims/sessions`。
+- 面板 `cardsWithStage` 读取 active/latest assignment：
+  - `delivery-failed` = 无 active 且 latest outcome=failed。
+  - `stalled` 的年龄计算纳入 assignment.startedAt（正在跑的任务不会被旧卡面时间误判停摆）。
+
+### 22.2 Outbox
+
+- 文件：`<MMCAS_HOME>/<role>/outbox.json`；单写者；原子写。
+- 状态：`pending / running / waiting / done / failed / dropped`。
+- 字段：`kind/stream/key/seq/attempts/nextAt/leaseUntil/owner/payload/lastError/result`。
+- 能力：幂等 key 合并、stream 内严格保序、退避（inject 2s→60s，5 次）、lease 回收、manual retry/drop、终态保留 200。
+- 当前状态：模块与测试已落地；poller/notices/A2A receive/send 已全部走 enqueue + drain；v1.8.1 增加跨进程 `outbox.lock`。
+
+### 22.3 Poller 四级模式
+
+- `off / observe / notify / auto`；`team.json`/API 选择；旧 `enabled/autoClaim` 自动迁移。
+- `observe` 只记录 `wouldClaim/wouldDispatch`，不写卡、不注入。
+- `notify` 只注入“请认领”，不翻牌；`auto` 翻牌 + 注入。
+- 手工“立即轮询一次”在 off 下作为诊断运行，使用 `autoClaim ? auto : notify`，不改持久模式。
+
+### 22.4 状态
+
+- 已落地：assignments、outbox 核心、poller 模式、session 复用、stage delivery-failed、面板 poller 模式选择。
+- poller/notices/A2A receive 已改为 `enqueue + drain`；outbox 失败在 `/api/state` 汇总，`/api/outbox` 可查看/retry/drop。
+- 测试：assignments 17 + outbox 22 + poller modes 12 + assignment panel 9；旧 poller 47、A2A 面板 13 全绿。
+- ~~待办：sync-daemon 侧 hint/计时联动、panel 专家 supervisor~~ 已落地（v1.7 M3/M4）。
+
+## 23. v1.7 M3 起步：notices/A2A 统一投递
+
+- **notice-deliver**：`consumeNotices` 扫描 pending notice → 每 notice/session 幂等入队 → handler 注入成功才写 `delivered`；失败由 outbox 退避重试，notice 保持 pending。
+- **A2A receive**：`handleA2AMessage` 解析目标会话 → `deliverInject` 入队 → 成功或 pending 返回 2xx（已持久接收）；无目标返回 false/503，客户端回落 notices；`ping` 即时。
+- **A2A send**：已改为 `a2a-send` outbox；在线即时发送，离线/永久错误立即写 notices 回落，瞬时错误退避。
+- **可观测**：`/api/state.outbox` 汇总 failed/waiting/running/pending；`/api/outbox` 列出条目，`/api/outbox/retry|drop` 人工处置；面板总控显示失败/等待计数。
+- **同步加速（panel + daemon）**：`ls-remote` 未变跳过 fetch；变更→commit→push→fetch/merge 分阶段计时；2s 文件监听触发 event sync；push 后 A2A `info` sync-hint；冲突年龄可见。daemon 写 `sync.state.json.phases` 与 `sync-hint.json`，panel 转发 daemon hint；v1.7 不做 relay。
+
+## 24. v1.7 M4 起步：专家核心
+
+- **runner**（`packages/core/experts/runner.mjs`）：`node <dshBin> --profile guide|reviewer --json <task>`，解析 `session/status/text/tool_*/final`；返回 sessionId、usage、finalText、退出码、超时与 stderr；支持 `onEvent`、`DSH_HOME`/env、cwd 沙箱、timeout kill。
+- **profile 配置**（`write-expert-config.mjs`）：从 headless 模板生成 `profiles/guide|reviewer`；写 personaPrefix / agent-default-model / llm-deepseek（baseURL/apiKeyEnv）；不读写真实 key。
+- **里程碑检测**（`watch.mjs`）：卡快照比较产出 reviewer `card.done/rework`、guide `card.created:P0/deps.changed/phase.changed`；去重键 `mode|rule|cardId|revision`，持久化 `experts-watch.json`；首次扫描只建 baseline。
+- **手动执行**：panel `/api/experts/run` → 沙箱副本 → budget 确认（chars×7e-5）→ headless runner（`workspace-write` 或 `read-only`）→ `report.md`/finalText → `audit/`/`guidance/` → 通知 captain；job/usage/session/sandbox/permissionMode 落 `experts-state.json`。
+- **只读**：`readOnly=true` 或 `team.experts[mode].permissionMode=read-only` 时，runner 设 `DSH_PERMISSION_MODE=read-only`；专家不写沙箱，报告取 final 文本。
+- **Attention 回注**：owner 面板每 10s 扫卡，检测最新 `[role|answer]` 行，按 `cardId|line` 哈希去重，经 inject outbox 注入该卡 assignment 会话；`/api/attention/scan|status` 可手动触发/查看。
+- **团队向导**：`/api/team` GET/POST 读写 `team.json`，覆盖 repo/Tailscale/mode/captain/deputy/专家宿主/模式；非法配置允许修复，captain 变更需当前队长确认或 `confirmCaptain=true`。
+- **跨角色转交**：`/api/tasks/handoff` 改 owner、追加 `[role|handoff]` 进度行，并向新 owner 发 `task-handoff` A2A（不可用时回落 notices）。
+- **A2A 端点**：panel 的 19400 单端口通过 `to=guide|reviewer` 路由到 expert outbox（`expert` kind）；A2A 协议角色扩展 guide/reviewer；远端客户端从 host peer 合成 guide/reviewer 地址；host 可轮换专家 token；无宿主/专家关闭时返回 false（客户端回落 notices）。
+- **面板**：总控“运行专家”表单（mode/dimension/card/note）；预算超阈值弹窗确认；结果/报告路径可见。
+- **auto 执行器**：里程碑 auto → `expert` outbox → 预算/单模式并发守门 → runner → 报告；超预算不静默执行，通知 captain。
+- **状态**：runner 15 + profile 11 + watch 11 + sandbox 12 + panel supervisor 10 + 手动运行 20 + A2A 端点 4 + auto 9 + 远端 5 项测试；三端实机/read-only 真机验证待做；不做费用标定。
+- **参考**：`docs/v1.7-expert-profile-spike.md`（headless profile 结论）与 `docs/v1.8-role-switch-spike.md`（多 preset 角色切换）。
+
+## 25. v1.8 传输 / 配对 / relay
+
+- **传输方案**：`team.transport.profile` 四选一；首次向导必须显式选择，缺依赖返回结构化 `errors[{code,field,message,fix}]`；`Transport Doctor` 复用同一批检查。
+- **成员/邀请**：`members.json`（device→person→role/captain）与 `invites.json`（只存 token 哈希）。邀请默认 24h、一次性、角色绑定；captain 邀请仅当前 captain 可发且需确认；可选下载邀请 JSON。
+- **relay**：`relay-hybrid` 用 Tailscale 内 bare git remote 作为快事实源、GitHub 镜像；`relay-only` 只用 relay，panel 同步前检查备份年龄（默认 24h）并支持 `git bundle` 导出。panel 与 sync-daemon 都按 relay 优先、hybrid 失败回落 origin；真实 relay 宿主/三端验收待做。
+- **角色 preset / 切换**：`write-role-presets.mjs` 在一个 profile 内生成 modeler/coder/writer 三个 `@deepseek-ai/dsh-agent-preset`，默认 `agent-preset-registry`；`switch-role.mjs` 改 `mmcas-panel.role` + 默认 preset，并切换 skills/git author/`team.roleModels`，记录 `mmcas-active-role.json`。已有非空会话不能原地换，需新建会话并重启。
+- **统一包**：`pack.mjs --role unified` 生成一份包含三个角色资产/skills 的包；setup 首次选择角色，角色密钥可放到 `pkg/secrets/<role>/`（bring-your-own）或用 `keybundle.mjs` 加密邀请包导入；`MMCAS_MULTI_PRESET=1` 生成三 preset。
+- **设置抽屉**：面板“设置”提供 Connections / Models / Memory / Experts / Security 五个分组，并保留当前/active 角色、preset 列表、传输体检、relay 状态与备份；编辑入口复用现有团队/专家房间，密钥不回显。
+- **专家记忆/恢复**：成功/失败工作项写 `workspace/experts/jobs.jsonl`（host/usage/report，随 git 同步）；成功报告摘要追加到 `memory/<host>/YYYY-MM-DD.md`，可被共享记忆检索；`expertStore.recoverInterrupted` 处理重启。v1.8.1 增加租约式多宿主接管；真实多机故障切换仍需验收。
+- **角色版本化**：`write-role-presets` 对每个 `role.md` 计算 SHA-256，可选 `roles/<role>/override.md` 追加到 base 后；版本清单写 `<DSH_HOME>/mmcas-role-versions.json`（base/override/combined），面板设置显示 description。base 更新时 override 继续叠加，不静默丢失。
+- **测试**：transport 24 + panel 15；members 16 + panel 12；invites 16 + panel 13；relay 11 + panel 13 + daemon 7；role presets 21 + switch-role 10 + panel 11 + dsh dump-config 5。
+
+## 26. v1.8.1 缺口收口
+
+> 审计发现“代码完成”与“完整实现/验收”之间仍有缺口；本节记录收口范围，真实环境项见 `docs/v1.8-acceptance.md`。
+
+- **测试基线**：relay 本地 URL 兼容 Git for Windows；`test-sync-daemon-guard.ps1` 复制 `team/relay.mjs` + `transport.mjs`；新增 `scripts/test-all.mjs` 统一回归。
+- **专家 HA**：`team.experts.ha` + `workspace/experts/host-lease.json`；候选优先级、租约、心跳、过期接管；A2A/supervisor/run 只认有效宿主。
+- **设置中心**：Providers/Model 切换、Memory embeddings/统计/归档、Experts host/mode/HA/预算入口、Security 权限/成员/token、Connections repo/Tailscale/transport/relay 均可编辑。
+- **transport 高级覆盖**：`overrides` 支持 github/tailscale/a2a/relay/syncHint/factSource/fastPath/backupExportRequired；冲突结构化拒绝；Doctor 显示覆盖。
+- **角色切换闭环**：skills 清单切换、git author、`team.roleModels` 默认模型、active-role 记录；空/新会话约束不变。
+- **密钥分发**：`keybundle.mjs` 加密邀请包（scrypt + AES-256-GCM），setup 可导入 `pkg/secrets/<role>/`；unified 包不再内置全角色 token。
+- **relay 守门**：relay-only/backupExportRequired 在 panel 同步前检查最近备份（默认 24h）；`/api/relay/status` 暴露 `backupFresh`。
+- **专家治理**：notices 支持 guide/reviewer；setup 自动生成专家 profile；`manageExperts` 限制专家宿主/模式/预算/HA；超预算需 captain/deputy；报告通知 captain + owner/requester。
+- **可靠性/配置**：outbox 跨进程锁与过期接管；`team.sync.hint`、`team.stage.stallMin` 生效；A2A 接收背压（503 + Retry-After）；per-device A2A token 哈希（兼容旧 per-role 映射）。
+- **任务卡/提示词**：新卡写 `spec: v5`；专家 prompt override 读取 `<MMCAS_HOME>/prompts/<mode>/<dimension>.md`。
+- **feature flags 决策**：不引入 reportV2/outbox/a2aDurable/experts.resident 双重路径；保留 `permissions.mode` 与 `poller.mode` 兼容开关。
+- **仍待真实环境**：三端 Tailnet/relay、真实 dsh session 角色切换、专家真实模型/read-only、跨宿主 HA 多机接管、统一包密钥分发实操。

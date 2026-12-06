@@ -4,9 +4,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 B="http://localhost:9377"
 TOKEN=$(grep -o 'token=[^ ]*' "$ROOT/logs/dsh-slave-test.log" | tail -1)
 echo "=== role ==="
-curl -s -m 5 "http://127.0.0.1:3210/api/state" | python -c "import json,sys; j=json.load(sys.stdin); print('role =', j.get('role'))"
+curl -s -m 5 "http://127.0.0.1:3080/mmcas/api/state" | python -c "import json,sys; j=json.load(sys.stdin); print('role =', j.get('role'))"
 echo "=== exec 端点拒绝非 Master ==="
-curl -s -m 5 -X POST "http://127.0.0.1:3210/api/exec" -H "Content-Type: application/json" -d '{"role":"coder","cmd":"python --version"}'
+curl -s -m 5 -X POST "http://127.0.0.1:3080/mmcas/api/exec" -H "Content-Type: application/json" -d '{"role":"coder","cmd":"python --version"}'
 echo
 T=$(cygpath -m "$(mktemp -d)")
 TAB=$(curl -s -m 20 -X POST "$B/tabs" -H "Content-Type: application/json" -d "{\"userId\":\"devslave\",\"sessionKey\":\"s\",\"url\":\"http://127.0.0.1:3199/?$TOKEN\"}")

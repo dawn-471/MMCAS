@@ -76,20 +76,20 @@ window.__ModuleLoader__.load({
     var COLS = [["todo", "待办", "#8a94a6"], ["doing", "进行中", "#4da3ff"], ["done", "完成", "#5fd38a"]];
     var ROLE_C = { modeler: "#4da3ff", coder: "#9c6bff", writer: "#5fd38a" };
     var ROLE_I = { modeler: "M", coder: "C", writer: "W" };
+    function capsOf(state) {
+      if (state && state.capabilities) return state.capabilities;
+      var r = (state && state.role) || "modeler";
+      return { mode: "legacy", role: r, captain: r === "modeler", deputy: false, createCard: r === "modeler", backCard: r !== "modeler", changeAnyCard: r === "modeler", changeOwnCard: true, deleteAnyCard: r === "modeler", sendAnyPeer: r === "modeler", remoteControl: r === "modeler", terminal: r === "modeler", manageTokens: r === "modeler", requestGuide: r === "modeler", manageExperts: r === "modeler" };
+    }
     // 看板/总控/记忆统一 30 秒一刷；刷新的数据源是宿主 /api/refresh —— 它先与 git 远端对齐
     // （coder、writer 端 push 的卡变更由此进来），再回最新的卡与同步水位
     var REFRESH_MS = 30000;
-    // 数据端点（0.2.1 双端适配）：window.__MMCAS_API__ 最高优先。
-    // 桌面端（dsh-app://，无端口）：固定 19398（须与 profile patch 的 mmcas-panel.port 一致）；
-    // web 端：端口约定 = web 端口 + 11（3199→3210、3200→3211），队友端默认 3080 → 3210。
-    var API = "http://127.0.0.1:3210";
+    // 数据端点：默认同源 /mmcas，由 DSH Web Server 在 web 与 dsh-app:// 桌面端统一提供。
+    // 不再从 location.port 推导，也没有桌面端 19398 特例。
+    // window.__MMCAS_API__ 仅供测试或独立部署显式覆盖。
+    var API = "/mmcas";
     if (typeof window !== "undefined" && window.__MMCAS_API__) {
       API = window.__MMCAS_API__;
-    } else if (typeof location !== "undefined" && location.protocol === "dsh-app:") {
-      API = "http://127.0.0.1:19398";
-    } else if (typeof location !== "undefined" && location.port) {
-      var _p = parseInt(location.port, 10);
-      if (location.port !== "3080" && _p >= 1024 && _p + 11 <= 65535) API = "http://127.0.0.1:" + (_p + 11);
     }
 
     function el(type, props) {
@@ -114,6 +114,28 @@ window.__ModuleLoader__.load({
     function syncText(sync) {
       if (!sync) return "同步状态读取中…";
       var t = "上次同步 " + fmtTime(sync.lastRunAt) + " · " + (sync.note || "");
+      if (sync.phases) {
+        var ph = sync.phases;
+        var parts = [];
+        if (ph.lsRemoteMs) parts.push("ls " + ph.lsRemoteMs + "ms");
+        if (ph.fetchMs) parts.push("fetch " + ph.fetchMs + "ms");
+        if (ph.mergeMs) parts.push("merge " + ph.mergeMs + "ms");
+        if (ph.pushMs) parts.push("push " + ph.pushMs + "ms");
+        if (parts.length) t += " · " + parts.join(" / ");
+      }
+      if (sync.hint && (sync.hint.sent || sync.hint.received)) t += " · hint " + sync.hint.sent + "/" + sync.hint.received;
+      if (sync.heartbeat && sync.heartbeat.phases) {
+        var hp = sync.heartbeat.phases;
+        var dp = [];
+        if (hp.lsRemoteMs) dp.push("ls " + hp.lsRemoteMs + "ms");
+        if (hp.commitMs) dp.push("commit " + hp.commitMs + "ms");
+        if (hp.fetchMs) dp.push("fetch " + hp.fetchMs + "ms");
+        if (hp.mergeMs) dp.push("merge " + hp.mergeMs + "ms");
+        if (hp.pushMs) dp.push("push " + hp.pushMs + "ms");
+        if (dp.length) t += " · 守护 " + dp.join("/");
+      }
+      if (sync.heartbeat && sync.heartbeat.lastEvent && sync.heartbeat.mode !== "normal") t += " · " + sync.heartbeat.lastEvent;
+      if (sync.conflictSince) t += " · 冲突自 " + fmtTime(sync.conflictSince);
       if (sync.running) t += "（正在与远端对齐）";
       if (sync.behind) t += "（落后 " + sync.behind + "）";
       else if (sync.ahead) t += "（领先 " + sync.ahead + "）";
@@ -136,6 +158,178 @@ window.__ModuleLoader__.load({
       var _o = useState(null), out = _o[0], setOut = _o[1];
       var _b = useState(false), busy = _b[0], setBusy = _b[1];
       var _sn = useState(false), syncing = _sn[0], setSyncing = _sn[1];
+      var _exm = useState("reviewer"), exMode = _exm[0], setExMode = _exm[1];
+      var _exd = useState("model"), exDim = _exd[0], setExDim = _exd[1];
+      var _exc = useState(""), exCard = _exc[0], setExCard = _exc[1];
+      var _exn = useState(""), exNote = _exn[0], setExNote = _exn[1];
+      var _exro = useState(false), exReadOnly = _exro[0], setExReadOnly = _exro[1];
+      var _exb = useState(false), exBusy = _exb[0], setExBusy = _exb[1];
+      var _exr = useState(""), exMsg = _exr[0], setExMsg = _exr[1];
+      var _tf = useState(null), teamForm = _tf[0], setTeamForm = _tf[1];
+      var _st = useState(false), showTeam = _st[0], setShowTeam = _st[1];
+      var _tm = useState(""), teamMsg = _tm[0], setTeamMsg = _tm[1];
+      var _tmsg = useState(""), transportMsg = _tmsg[0], setTransportMsg = _tmsg[1];
+      var _mem = useState(null), membersState = _mem[0], setMembersState = _mem[1];
+      var _memmsg = useState(""), memberMsg = _memmsg[0], setMemberMsg = _memmsg[1];
+      var _inv = useState(null), invitesState = _inv[0], setInvitesState = _inv[1];
+      var _invmsg = useState(""), inviteMsg = _invmsg[0], setInviteMsg = _invmsg[1];
+
+      useEffect(function () {
+        if (teamForm || !state || !state.team) return;
+        var t = state.team;
+        setTeamForm({
+          repo: t.repo || "",
+          tailscale: !!(t.tailscale && t.tailscale.enabled),
+          mode: (t.permissions && t.permissions.mode) || "legacy",
+          captain: t.captain || "modeler",
+          deputy: t.deputy || "",
+          host: (t.experts && t.experts.host) || "",
+          expertsMode: (t.experts && t.experts.mode) || "observe",
+          transportProfile: t.transport && t.transport.profile ? t.transport.profile : (state.teamExists ? "github-only" : ""),
+          relayUrl: (t.transport && t.transport.relay && t.transport.relay.url) || ""
+        });
+      }, [state]);
+
+      function saveTeam() {
+        if (!teamForm) return;
+        if (!teamForm.transportProfile) { setTeamMsg("请先选择传输方案"); return; }
+        var payload = {
+          repo: teamForm.repo,
+          tailscale: { enabled: !!teamForm.tailscale },
+          mode: teamForm.mode,
+          captain: teamForm.captain,
+          deputy: teamForm.deputy || "",
+          experts: { host: teamForm.host || "", mode: teamForm.expertsMode || "observe" },
+          transport: { profile: teamForm.transportProfile || "github-only", relay: { url: teamForm.relayUrl || "" } }
+        };
+        var oldCaptain = state && state.team && state.team.captain;
+        if (oldCaptain && oldCaptain !== teamForm.captain) {
+          if (!window.confirm("队长将从 " + oldCaptain + " 变更为 " + teamForm.captain + "，确认？")) return;
+          payload.confirmCaptain = true;
+        }
+        apiCall("POST", "/api/team", payload).then(function (r) {
+          if (r && r.ok) { setTeamMsg("团队设置已保存"); setShowTeam(false); load(); }
+          else setTeamMsg(teamErrorText(r));
+        }).catch(function (e) { setTeamMsg(String(e)); });
+      }
+
+      function teamErrorText(r) {
+        if (r && Array.isArray(r.errors) && r.errors.length) {
+          return r.errors.map(function (e) {
+            return e.message + (e.fix ? "（" + e.fix + "）" : "");
+          }).join("；");
+        }
+        return (r && r.error) || "保存失败";
+      }
+
+      function loadMembers() {
+        apiCall("GET", "/api/members").then(function (r) {
+          if (r && r.ok) setMembersState(r);
+          else setMemberMsg((r && r.error) || "成员信息读取失败");
+        }).catch(function (e) { setMemberMsg(String(e)); });
+        apiCall("GET", "/api/invites").then(function (r) {
+          if (r && r.ok) setInvitesState(r);
+        }).catch(function () {});
+      }
+
+      useEffect(function () { loadMembers(); }, []);
+
+      function downloadInviteFile(r) {
+        try {
+          var blob = new Blob([JSON.stringify(r.bundle, null, 2)], { type: "application/json" });
+          var a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = "mmcas-invite-" + r.invite.id + ".json";
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+        } catch (e) {}
+      }
+
+      function generateInvite() {
+        var role = window.prompt("邀请角色（modeler|coder|writer）:", "coder");
+        if (!role || ["modeler", "coder", "writer"].indexOf(role) < 0) return;
+        var ttl = window.prompt("有效期（小时，1-168）:", "24");
+        if (ttl === null) return;
+        var captain = window.confirm("这是 captain 邀请吗？（仅当前 captain 可发）");
+        apiCall("POST", "/api/invites", { role: role, ttlHours: Number(ttl) || 24, captain: captain, confirmCaptain: captain }).then(function (r) {
+          if (!r || !r.ok) { setInviteMsg((r && r.error) || "生成邀请失败"); return; }
+          setInvitesState(null);
+          setInviteMsg("邀请 " + role + " 已生成，有效期至 " + r.invite.expiresAt);
+          if (window.confirm("是否下载邀请文件？（可离线发给新成员）")) downloadInviteFile(r);
+          window.prompt("邀请码（一次性，复制给新成员）:", r.token);
+          loadMembers();
+        }).catch(function (e) { setInviteMsg(String(e)); });
+      }
+
+      function claimWithInvite() {
+        var token = window.prompt("邀请码:", "");
+        if (!token || !token.trim()) return;
+        var person = window.prompt("显示名（可选）:", "");
+        if (person === null) return;
+        var confirmCaptain = window.confirm("如果这是 captain 邀请，确认认领 captain？");
+        apiCall("POST", "/api/members/claim", { token: token.trim(), person: person.trim(), confirmCaptain: confirmCaptain }).then(function (r) {
+          if (r && r.ok) {
+            setMembersState(r);
+            setMemberMsg("已凭邀请加入：" + r.member.role);
+            loadMembers();
+          } else {
+            setMemberMsg((r && r.error) || "邀请认领失败");
+          }
+        }).catch(function (e) { setMemberMsg(String(e)); });
+      }
+
+      function claimMember() {
+        var role = window.prompt("认领角色（modeler|coder|writer）:", "");
+        if (!role || ["modeler", "coder", "writer"].indexOf(role) < 0) return;
+        var person = window.prompt("显示名（可选）:", "");
+        if (person === null) return;
+        var captain = window.confirm("是否同时认领 captain？（会转移现有 captain）");
+        apiCall("POST", "/api/members/claim", { role: role, person: person.trim(), captain: captain, confirmCaptain: captain }).then(function (r) {
+          if (r && r.ok) {
+            setMembersState(r);
+            setMemberMsg("已认领 " + role + (captain ? " / captain" : ""));
+            loadMembers();
+          } else {
+            setMemberMsg((r && r.error) || "认领失败");
+          }
+        }).catch(function (e) { setMemberMsg(String(e)); });
+      }
+
+      function doctorTransport() {
+        apiCall("GET", "/api/transport/doctor").then(function (r) {
+          if (!r || r.error) { setTransportMsg((r && r.error) || "体检失败"); return; }
+          var bad = (r.checks || []).filter(function (c) { return c.status === "fail"; });
+          var warn = (r.checks || []).filter(function (c) { return c.status === "warn"; });
+          setTransportMsg((r.ok ? "体检通过" : "体检失败") + " · " + r.profile + " · 推荐 " + r.recommended
+            + (bad.length ? " · 失败: " + bad.map(function (c) { return c.id; }).join(",") : "")
+            + (warn.length ? " · 提醒: " + warn.map(function (c) { return c.id; }).join(",") : ""));
+        }).catch(function (e) { setTransportMsg(String(e)); });
+      }
+
+      function backupRelay() {
+        apiCall("POST", "/api/relay/backup", {}).then(function (r) {
+          if (r && r.ok) setTransportMsg("备份已导出：" + r.file + "（" + r.bytes + " bytes）");
+          else setTransportMsg((r && r.error) || "备份失败");
+        }).catch(function (e) { setTransportMsg(String(e)); });
+      }
+
+      function runExpert(confirm) {
+        setExBusy(true);
+        setExMsg("");
+        apiCall("POST", "/api/experts/run", { mode: exMode, dimension: exDim, cardId: exCard, note: exNote, confirm: !!confirm, readOnly: !!exReadOnly }).then(function (r) {
+          setExBusy(false);
+          if (r && r.ok) {
+            setExMsg("已生成报告：" + (r.reportPath || (r.job && r.job.id) || ""));
+            load();
+          } else if (r && r.needsConfirm) {
+            if (window.confirm("预估 ¥" + r.estimate + "，今日已用 ¥" + r.spent + " / 预算 ¥" + r.budget + "。继续？")) runExpert(true);
+            else setExMsg("已取消（预算确认）");
+          } else {
+            setExMsg((r && r.error) || "运行失败");
+          }
+        }).catch(function (e) { setExBusy(false); setExMsg(String(e)); });
+      }
 
       function load() {
         fetch(API + "/api/state").then(function (r) { return r.json(); }).then(function (s) { setState(s); }).catch(function () {});
@@ -151,6 +345,7 @@ window.__ModuleLoader__.load({
       }
 
       var devs = (state && state.devices) || {};
+      var attention = (state && state.attention) || [];
       var git = (state && state.git) || { log: [], branch: "", ahead: 0, behind: 0 };
       var role = roleSel || "coder";
 
@@ -197,36 +392,63 @@ window.__ModuleLoader__.load({
           .catch(function () {});
       }, []);
 
+      var pollerMode = (pollerState && pollerState.mode) || (pollerState && pollerState.enabled ? (pollerState.autoClaim ? "auto" : "notify") : "off");
+      var outboxState = state && state.outbox;
+      var expertState = state && state.experts;
+      var exDims = exMode === "reviewer" ? [["model", "模型"], ["code", "代码"]] : [["direction", "方向"], ["model", "模型"], ["code", "代码"]];
+      var expertRunUi = expertState && expertState.isHost && expertState.mode !== "off" ? el("div", { className: "mmcas-mem" },
+        el("div", { className: "mmcas-sec" }, "运行专家（手动）"),
+        el("div", { className: "mmcas-row" },
+          el("select", {
+            className: "mmcas-select", style: { width: "110px", flex: "none" }, value: exMode,
+            onChange: function (e) { setExMode(e.target.value); setExDim(e.target.value === "reviewer" ? "model" : "direction"); }
+          },
+            el("option", { value: "reviewer" }, "Reviewer"),
+            el("option", { value: "guide" }, "Guide")
+          ),
+          el("select", {
+            className: "mmcas-select", style: { width: "100px", flex: "none" }, value: exDim,
+            onChange: function (e) { setExDim(e.target.value); }
+          },
+            exDims.map(function (pair) { return el("option", { value: pair[0], key: pair[0] }, pair[1]); })
+          ),
+          el("input", { className: "mmcas-input", placeholder: "卡号（可选，如 T-001）", value: exCard, onChange: function (e) { setExCard(e.target.value); } })
+        ),
+        el("textarea", { className: "mmcas-textarea", placeholder: "补充说明（可选：卡点 / 希望重点判断的方向）", value: exNote, onChange: function (e) { setExNote(e.target.value); } }),
+        el("div", { className: "mmcas-row", style: { marginTop: "6px" } },
+          el("label", { className: "mmcas-sync" },
+            el("input", { type: "checkbox", checked: !!exReadOnly, onChange: function (e) { setExReadOnly(e.target.checked); } }),
+            " 只读（不回写沙箱，用 final 文本作报告）"
+          )
+        ),
+        el("div", { className: "mmcas-row", style: { marginTop: "6px" } },
+          el("button", { className: "mmcas-btn-primary", disabled: exBusy, onClick: function () { runExpert(false); } }, exBusy ? "运行中…" : "运行专家"),
+          el("span", { className: "mmcas-sync" }, "今日 ¥" + (expertState.spentCny || 0) + " · mode=" + expertState.mode)
+        ),
+        exMsg ? el("div", { className: "mmcas-empty" }, exMsg) : null
+      ) : null;
       var pollerUi = el(Fragment, null,
         el("div", { className: "mmcas-sec" }, "任务轮询器（自动接取派发）"),
         el("div", { className: "mmcas-row" },
-          el("button", {
-            className: pollerState && pollerState.enabled ? "mmcas-btn-primary" : "mmcas-btn-ghost",
-            onClick: function () { setPoller(true); }
-          }, "开启：自动轮询接取"),
-          el("button", {
-            className: pollerState && !pollerState.enabled ? "mmcas-btn-primary" : "mmcas-btn-ghost",
-            onClick: function () { setPoller(false); }
-          }, "关闭：能工智人接取")
-        ),
-        el("div", { className: "mmcas-row" },
-          el("button", {
-            className: pollerState && pollerState.autoClaim ? "mmcas-btn-primary" : "mmcas-btn-ghost",
-            onClick: function () { setPollerOpt({ autoClaim: true }); }
-          }, "自动接取：开（todo→doing 由轮询器翻牌）"),
-          el("button", {
-            className: pollerState && pollerState.autoClaim === false ? "mmcas-btn-primary" : "mmcas-btn-ghost",
-            onClick: function () { setPollerOpt({ autoClaim: false }); }
-          }, "自动接取：关（只提醒、不翻牌）"),
+          el("select", {
+            className: "mmcas-select",
+            style: { width: "150px", flex: "none" },
+            value: pollerMode,
+            onChange: function (e) { setPollerOpt({ mode: e.target.value }); }
+          },
+            el("option", { value: "off" }, "off · 关闭"),
+            el("option", { value: "observe" }, "observe · 只记录"),
+            el("option", { value: "notify" }, "notify · 只提醒"),
+            el("option", { value: "auto" }, "auto · 自动接取")
+          ),
           el("button", {
             className: "mmcas-btn-ghost",
             onClick: function () { apiCall("POST", "/api/poller/now", {}).then(function (r) { if (r && r.tick) setLastTick(r.tick); loadPoller(); }); }
           }, "立即轮询一次")
         ),
         el("div", { className: "mmcas-empty" },
-          pollerState && pollerState.enabled
-            ? "轮询中（每 " + (pollerState.intervalSec || 120) + " 秒）· 上次检测 " + (pollerState.lastRun ? new Date(pollerState.lastRun).toLocaleTimeString() : "—")
-              + " · 自动接取 " + (pollerState.autoClaim === false ? "关" : "开")
+          pollerMode !== "off"
+            ? "轮询中（每 " + (pollerState.intervalSec || 120) + " 秒）· 模式 " + pollerMode + " · 上次检测 " + (pollerState.lastRun ? new Date(pollerState.lastRun).toLocaleTimeString() : "—")
               + (pollerState.lastFound && pollerState.lastFound.length ? " · 本轮就绪: " + pollerState.lastFound.join(",") : "")
               + (pollerState.lastBlocked && pollerState.lastBlocked.length ? " · 被 WIP 挡住: " + pollerState.lastBlocked.join(",") : "")
               + (pollerState.lastTargetSessionId ? " · 派发到会话 " + String(pollerState.lastTargetSessionId).slice(0, 12) : "")
@@ -234,8 +456,20 @@ window.__ModuleLoader__.load({
                   ? " · 最近自动接取: " + pollerState.claims.map(function (c) { return c.id; }).join(",") : "")
             : "已关闭——agent 仅在能工智人发话时接取任务"
         ),
+        outboxState && (outboxState.failed || outboxState.waiting)
+          ? el("div", { className: "mmcas-empty warn" }, "outbox：失败 " + outboxState.failed + " · 等待 " + outboxState.waiting + "（/api/outbox 可查看/重试）")
+          : null,
+        expertState && expertState.host
+          ? el("div", { className: "mmcas-empty" },
+            "专家：host=" + expertState.host + " · mode=" + expertState.mode + " · "
+              + (expertState.isHost ? "本机" : "远端")
+              + (expertState.lastScanAt ? " · 最近扫描 " + new Date(expertState.lastScanAt).toLocaleTimeString() : "")
+              + (expertState.pending ? " · 最近触发 " + expertState.pending : ""))
+          : null,
+        expertRunUi,
         lastTick ? el("div", { className: "mmcas-empty" },
-          "本次 tick：" + (lastTick.claimed && lastTick.claimed.length ? "自动接取 " + lastTick.claimed.join(",") + "；" : "")
+          "本次 tick：" + (lastTick.wouldClaim && lastTick.wouldClaim.length ? "本会接取 " + lastTick.wouldClaim.join(",") + "；" : "")
+            + (lastTick.claimed && lastTick.claimed.length ? "自动接取 " + lastTick.claimed.join(",") + "；" : "")
             + (lastTick.dispatched && lastTick.dispatched.length ? "已派发 " + lastTick.dispatched.join(",") : "无派发")
             + (lastTick.note ? "；" + lastTick.note : "")) : null
       );
@@ -273,7 +507,8 @@ window.__ModuleLoader__.load({
       function ackNotice(id) { apiCall("POST", "/api/notices/ack", { id: id }).then(function () { loadNotices(); }); }
       var KIND_LABEL = { ruling: "裁决请求", error: "错误上报", stop: "停止指令", info: "一般" };
       var myRoleN = (state && state.role) || "coder";
-      var noticeTargets = myRoleN === "modeler" ? ["coder", "writer", "modeler", "all"] : ["modeler"];
+      var overviewCaps = capsOf(state);
+      var noticeTargets = overviewCaps.sendAnyPeer ? ["coder", "writer", "modeler", "all"] : ["modeler"];
       var inboxList = (notices || []).filter(function (n) { return n.to === myRoleN || n.to === "all" || n.from === myRoleN; }).slice(0, 12);
       function rotateToken() {
         if (!window.confirm("轮换 " + tokRole + " 的 A2A token？其他端需同步新的 a2a-tokens.json 后才能互发。")) return;
@@ -301,11 +536,13 @@ window.__ModuleLoader__.load({
         el("div", { className: "mmcas-row" },
           a2aLine,
           el("button", { className: "mmcas-btn-ghost", onClick: function () { apiCall("POST", "/api/a2a/refresh", {}).then(function () { loadNotices(); }); } }, "刷新 A2A")),
-        (state && state.role) === "modeler" ? el("div", { className: "mmcas-row" },
+        overviewCaps.manageTokens ? el("div", { className: "mmcas-row" },
           el("select", { className: "mmcas-select", style: { width: "100px", flex: "none" }, value: tokRole, onChange: function (e) { setTokRole(e.target.value); } },
             el("option", { value: "coder" }, "coder"),
             el("option", { value: "writer" }, "writer"),
-            el("option", { value: "modeler" }, "modeler")),
+            el("option", { value: "modeler" }, "modeler"),
+            el("option", { value: "guide" }, "guide"),
+            el("option", { value: "reviewer" }, "reviewer")),
           el("button", { className: "mmcas-btn-ghost", onClick: rotateToken }, "轮换 token"),
           el("button", { className: "mmcas-btn-danger", onClick: revokeToken }, "吊销 token")) : null,
         tokMsg ? el("div", { className: "mmcas-empty" }, tokMsg) : null,
@@ -401,12 +638,33 @@ window.__ModuleLoader__.load({
         );
       }
 
-      // 操控门户仅 Master（role 来自 /api/state）
-      var isMaster = (state && state.role) === "modeler";
+      // 操控门户：legacy 下仅 modeler；equal 下全员（能力位来自 /api/state）
+      var remoteState = (state && state.remote) || { pendingIn: [], leases: [] };
+      function requestRemote() {
+        var reason = window.prompt("申请远程控制 " + (roleSel || "coder") + "（原因）:", "");
+        if (reason === null) return;
+        apiCall("POST", "/api/remote/request", { target: roleSel || "coder", reason: reason.trim(), minutes: 15 }).then(function (r) {
+          if (r && r.ok) { window.alert("已发起远程控制请求 " + r.id + "，等待对方批准"); load(); }
+          else window.alert((r && r.error) || "请求失败");
+        });
+      }
+      function approveRemote(id) {
+        apiCall("POST", "/api/remote/approve", { id: id, minutes: 15 }).then(function (r) {
+          if (r && r.ok) { window.alert("已批准，lease 到期 " + new Date(r.expiresAt).toLocaleTimeString()); load(); }
+          else window.alert((r && r.error) || "批准失败");
+        });
+      }
+      function denyRemote(id) {
+        apiCall("POST", "/api/remote/deny", { id: id }).then(function (r) {
+          if (r && r.ok) load(); else window.alert((r && r.error) || "拒绝失败");
+        });
+      }
+      var isMaster = overviewCaps.remoteControl;
       var controlPortal = isMaster ? el(Fragment, null,
-        el("div", { className: "mmcas-sec" }, "Slave 操控门户"),
+        el("div", { className: "mmcas-sec" }, "远程操控门户"),
         el("div", { className: "mmcas-row" },
           el("select", { className: "mmcas-select", style: { width: "110px", flex: "none" }, value: roleSel || "coder", onChange: function (e) { setRoleSel(e.target.value); } },
+            el("option", { value: "modeler" }, "建模手 M"),
             el("option", { value: "coder" }, "编程手 C"),
             el("option", { value: "writer" }, "论文手 W")
           ),
@@ -423,12 +681,131 @@ window.__ModuleLoader__.load({
           el("button", { className: "mmcas-btn-ghost", onClick: function () { runCmd("python --version"); } }, "Python 版本"),
           el("button", { className: "mmcas-btn-ghost", onClick: function () { runCmd("cd workspace && git status -sb"); } }, "工作区状态")
         ),
-        el("div", { className: "mmcas-console" }, out || "（执行结果将显示在此）")
+        el("div", { className: "mmcas-console" }, out || "（执行结果将显示在此）"),
+        el("div", { className: "mmcas-sec" }, "远程控制授权"),
+        el("div", { className: "mmcas-row" },
+          el("button", { className: "mmcas-btn-ghost", onClick: requestRemote }, "申请远程授权（" + (roleSel || "coder") + "）")
+        ),
+        remoteState.pendingIn && remoteState.pendingIn.length
+          ? remoteState.pendingIn.map(function (item) {
+            return el("div", { className: "mmcas-row", key: item.id },
+              el("span", null, item.requester + " 申请：" + (item.reason || "远程控制")),
+              el("button", { className: "mmcas-btn-primary", onClick: function () { approveRemote(item.id); } }, "批准"),
+              el("button", { className: "mmcas-btn-danger", onClick: function () { denyRemote(item.id); } }, "拒绝")
+            );
+          })
+          : el("div", { className: "mmcas-empty" }, "无待批准的远程控制请求"),
+        remoteState.leases && remoteState.leases.length
+          ? el("div", { className: "mmcas-empty" }, "已授权：" + remoteState.leases.map(function (lease) {
+            return lease.target + " 至 " + new Date(lease.expiresAt).toLocaleTimeString();
+          }).join(" · "))
+          : null
       ) : null;
 
+      var membersUi = el("div", { className: "mmcas-mem" },
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-sync" }, "成员认领 · 本机 " + ((membersState && membersState.device) || "…")),
+          el("button", { className: "mmcas-btn-ghost", onClick: generateInvite }, "生成邀请"),
+          el("button", { className: "mmcas-btn-ghost", onClick: claimWithInvite }, "凭邀请码加入"),
+          el("button", { className: "mmcas-btn-ghost", onClick: claimMember }, "直接认领")
+        ),
+        invitesState && invitesState.doctor
+          ? el("div", { className: "mmcas-sync" }, "邀请 " + invitesState.doctor.active + " 个有效 · " + invitesState.doctor.expired + " 个过期 · " + invitesState.doctor.used + " 个已用")
+          : null,
+        inviteMsg ? el("div", { className: "mmcas-sync" }, inviteMsg) : null,
+        membersState && membersState.roster && membersState.roster.members.length
+          ? el("div", { className: "mmcas-chips" }, membersState.roster.members.map(function (m) {
+            return el("span", { className: "mmcas-chip", key: m.device }, m.device + " · " + m.role + (m.captain ? " ★" : ""));
+          }))
+          : el("div", { className: "mmcas-empty" }, "尚无成员；首人认领后 members.json 随 git 同步。"),
+        membersState && membersState.doctor
+          ? el("div", { className: "mmcas-sync " + (membersState.doctor.ok ? "" : "warn") },
+            "配对体检 " + (membersState.doctor.ok ? "通过" : "有风险")
+            + (membersState.doctor.missing && membersState.doctor.missing.length ? " · 缺少 " + membersState.doctor.missing.join(",") : "")
+            + (membersState.doctor.captain ? " · captain " + membersState.doctor.captain : ""))
+          : null,
+        memberMsg ? el("div", { className: "mmcas-sync" }, memberMsg) : null
+      );
+
+      var teamUi = el("div", null,
+        el("div", { className: "mmcas-sec" }, "团队设置"),
+        state && state.teamError ? el("div", { className: "mmcas-mem-hint warn" }, "team.json 非法：" + state.teamError) : null,
+        el("div", { className: "mmcas-mem" },
+          el("div", { className: "mmcas-row" },
+            el("span", { className: "mmcas-sync" }, "模式 " + (((state && state.team) || {}).permissions || {}).mode + " · 队长 " + ((state && state.team) || {}).captain + " · 专家宿主 " + ((((state && state.team) || {}).experts || {}).host || "无") + " · 传输 " + ((state && state.teamExists) ? ((((state && state.team) || {}).transport || {}).profile || "github-only") : ((teamForm && teamForm.transportProfile) || "未选择"))),
+            el("button", { className: "mmcas-btn-ghost", onClick: function () { setShowTeam(!showTeam); } }, showTeam ? "收起" : "编辑")
+          ),
+          showTeam && teamForm ? el("div", null,
+            el("div", { className: "mmcas-row" },
+              el("span", { className: "mmcas-sync" }, "仓库"),
+              el("input", { className: "mmcas-input", value: teamForm.repo, placeholder: "git@github.com:org/repo.git", onChange: function (e) { setTeamForm(Object.assign({}, teamForm, { repo: e.target.value })); } })
+            ),
+            el("div", { className: "mmcas-row" },
+              el("select", { className: "mmcas-select", value: teamForm.mode, onChange: function (e) { setTeamForm(Object.assign({}, teamForm, { mode: e.target.value })); } },
+                el("option", { value: "equal" }, "equal 平权"),
+                el("option", { value: "legacy" }, "legacy 旧模式")
+              ),
+              el("select", { className: "mmcas-select", value: teamForm.captain, onChange: function (e) { setTeamForm(Object.assign({}, teamForm, { captain: e.target.value })); } },
+                ["modeler", "coder", "writer"].map(function (id) { return el("option", { key: id, value: id }, "队长 " + id); })
+              ),
+              el("select", { className: "mmcas-select", value: teamForm.deputy, onChange: function (e) { setTeamForm(Object.assign({}, teamForm, { deputy: e.target.value })); } },
+                el("option", { value: "" }, "无副队长"),
+                ["modeler", "coder", "writer"].map(function (id) { return el("option", { key: id, value: id }, "副队长 " + id); })
+              )
+            ),
+            el("div", { className: "mmcas-row" },
+              el("label", { className: "mmcas-sync" },
+                el("input", { type: "checkbox", checked: !!teamForm.tailscale, onChange: function (e) { setTeamForm(Object.assign({}, teamForm, { tailscale: e.target.checked })); } }),
+                " 使用 Tailscale"
+              ),
+              el("select", { className: "mmcas-select", value: teamForm.host, onChange: function (e) { setTeamForm(Object.assign({}, teamForm, { host: e.target.value })); } },
+                el("option", { value: "" }, "专家不常驻"),
+                ["modeler", "coder", "writer"].map(function (id) { return el("option", { key: id, value: id }, "专家宿主 " + id); })
+              ),
+              el("select", { className: "mmcas-select", value: teamForm.expertsMode, onChange: function (e) { setTeamForm(Object.assign({}, teamForm, { expertsMode: e.target.value })); } },
+                el("option", { value: "off" }, "专家关闭"),
+                el("option", { value: "observe" }, "专家观察"),
+                el("option", { value: "notify" }, "专家通知"),
+                el("option", { value: "auto" }, "专家自动")
+              )
+            ),
+            el("div", { className: "mmcas-row" },
+              el("select", { className: "mmcas-select", value: teamForm.transportProfile, onChange: function (e) { setTeamForm(Object.assign({}, teamForm, { transportProfile: e.target.value })); } },
+                el("option", { value: "" }, "选择传输方案…"),
+                el("option", { value: "github-only" }, "传输：仅 GitHub"),
+                el("option", { value: "tailscale-hybrid" }, "传输：Tailscale 混合"),
+                el("option", { value: "relay-hybrid" }, "传输：Relay 混合"),
+                el("option", { value: "relay-only" }, "传输：仅 Relay（实验性）")
+              ),
+              el("input", { className: "mmcas-input", value: teamForm.relayUrl, placeholder: "relay URL（relay 方案必填）", onChange: function (e) { setTeamForm(Object.assign({}, teamForm, { relayUrl: e.target.value })); } }),
+              el("button", { className: "mmcas-btn-ghost", onClick: doctorTransport }, "传输体检"),
+              el("button", { className: "mmcas-btn-ghost", onClick: backupRelay }, "导出备份")
+            ),
+            transportMsg ? el("div", { className: "mmcas-sync" }, transportMsg) : null,
+            el("div", { className: "mmcas-row" },
+              el("button", { className: "mmcas-btn-primary", onClick: saveTeam }, "保存团队设置"),
+              teamMsg ? el("span", { className: "mmcas-sync" }, teamMsg) : null
+            )
+          ) : el("div", { className: "mmcas-empty" }, "repo " + ((((state && state.team) || {}).repo) || "未设置") + " · 新成员默认继承该团队配置"),
+          !showTeam && teamMsg ? el("div", { className: "mmcas-sync" }, teamMsg) : null
+        ),
+        membersUi
+      );
+
       return el(Fragment, null,
+        el("div", { className: "mmcas-sec" }, "待你处理"),
+        attention.length ? el("div", { className: "mmcas-mem" }, attention.slice(0, 8).map(function (item) {
+          return el("div", { className: "mmcas-row", key: item.id },
+            el("span", { style: { fontWeight: 700 } }, item.id),
+            el("span", null, item.title || ""),
+            el("span", { className: "mmcas-sync" }, item.stageLabel || item.stage || ""),
+            el("span", { className: "mmcas-sync" }, item.owner || ""),
+            item.question ? el("span", { className: "mmcas-empty" }, item.question) : null
+          );
+        })) : el("div", { className: "mmcas-empty" }, "暂时没有需要你处理的事。"),
         el("div", { className: "mmcas-sec" }, "成员设备"),
         el("div", { className: "mmcas-chips" }, devChips),
+        teamUi,
         pollerUi,
         noticesUi,
         syncUi,
@@ -470,6 +847,7 @@ window.__ModuleLoader__.load({
       var _e = useState(""), err = _e[0], setErr = _e[1];
       var _f = useState("all"), filter = _f[0], setFilter = _f[1];
       var _r = useState("modeler"), myRole = _r[0], setMyRole = _r[1];
+      var _cap = useState(null), capsState = _cap[0], setCapsState = _cap[1];
       var _wl = useState(0), wipLimit = _wl[0], setWipLimit = _wl[1];
       var _ed = useState(false), editing = _ed[0], setEditing = _ed[1];
       var _ef = useState({ title: "", owner: "coder", priority: "P1", deps: "", desc: "" }), form = _ef[0], setForm = _ef[1];
@@ -495,7 +873,7 @@ window.__ModuleLoader__.load({
       }
       useEffect(function () {
         load(false);
-        fetch(API + "/api/state").then(function (r) { return r.json(); }).then(function (s) { if (s && s.role) setMyRole(s.role); if (s && typeof s.wipLimit === "number") setWipLimit(s.wipLimit); }).catch(function () {});
+        fetch(API + "/api/state").then(function (r) { return r.json(); }).then(function (s) { if (s && s.role) setMyRole(s.role); if (s && s.capabilities) setCapsState(s.capabilities); if (s && typeof s.wipLimit === "number") setWipLimit(s.wipLimit); }).catch(function () {});
         var t = setInterval(function () { load(false); }, REFRESH_MS);
         return function () { clearInterval(t); };
       }, []);
@@ -521,6 +899,18 @@ window.__ModuleLoader__.load({
           if (r.ok) { load(); setDetail(null); } else { setErr(r.error || "删除失败"); }
         });
       }
+      function reportCard(id, state, question, answer) {
+        var payload = { id: id, state: state };
+        if (question) payload.question = question;
+        if (answer) payload.note = answer;
+        else {
+          var note = window.prompt("说明 / 证据（可选）:", "");
+          if (note && note.trim()) payload.note = note.trim();
+        }
+        apiCall("POST", "/api/tasks/report", payload).then(function (r) {
+          if (r && r.ok) { load(); setDetail(null); } else { setErr((r && r.error) || "报告失败"); }
+        });
+      }
       function create() {
         if (!title.trim()) { setErr("标题必填"); return; }
         var depsArr = depsIn.split(/[,，\s]+/).map(function (s) { return s.trim(); }).filter(function (x) { return x; });
@@ -538,7 +928,8 @@ window.__ModuleLoader__.load({
         : cards;
       var detailCard = detail ? cards.find(function (c) { return c.id === detail; }) : null;
       var pendingDeps = detailCard ? depsPending(detailCard, cards) : [];
-      var canAct = detailCard ? (myRole === "modeler" || detailCard.owner === myRole) : false;
+      var caps = capsOf({ capabilities: capsState, role: myRole });
+      var canAct = detailCard ? (caps.changeAnyCard || detailCard.owner === myRole) : false;
 
       var board = COLS.map(function (c) {
         var items = visible.filter(function (x) { return x.status === c[0]; });
@@ -556,6 +947,7 @@ window.__ModuleLoader__.load({
                   el("span", { style: { fontWeight: 700, color: card.priority === "P0" ? "#ff7d6b" : card.priority === "P1" ? "#ffb84d" : "inherit" } }, card.priority || "P1"),
                   avatar(card.owner),
                   card.updated || card.created || "",
+                  card.stageLabel || card.stage ? el("span", { style: { marginLeft: "6px", color: "#9ab" } }, "· " + (card.stageLabel || card.stage)) : null,
                   wait.length ? "⏳ 等待 " + wait.join(",") : ""
                 )
               );
@@ -566,11 +958,11 @@ window.__ModuleLoader__.load({
 
       return el(Fragment, null,
         el("div", { className: "mmcas-row" },
-          myRole === "modeler" ? el("button", { className: "mmcas-btn-primary", onClick: function () { setCreating(!creating); setDetail(null); } }, creating ? "收起表单" : "新建任务") : null,
+          caps.createCard ? el("button", { className: "mmcas-btn-primary", onClick: function () { setCreating(!creating); setDetail(null); } }, creating ? "收起表单" : "新建任务") : null,
           el("button", { className: filter === "all" ? "mmcas-btn-primary" : "mmcas-btn-ghost", onClick: function () { setFilter("all"); } }, "全部"),
           el("button", { className: filter === "mine" ? "mmcas-btn-primary" : "mmcas-btn-ghost", onClick: function () { setFilter("mine"); } }, "我的任务"),
-          myRole === "modeler" ? el("button", { className: filter === "inbox" ? "mmcas-btn-primary" : "mmcas-btn-ghost", onClick: function () { setFilter("inbox"); } }, "收件箱") : null,
-          myRole === "modeler" ? null : el("button", { className: "mmcas-btn-ghost", onClick: function () { var t = window.prompt("问题卡标题（简述要裁决或上报的问题）:", ""); if (!t || !t.trim()) return; var d = window.prompt("问题描述（上下文/证据）:", ""); apiCall("POST", "/api/backcard", { title: t.trim(), desc: (d || "").trim() }).then(function (r) { if (r && r.ok) { window.alert("已提交回程卡 " + r.id); load(); } else setErr((r && r.error) || "提交失败"); }); } }, "提交问题卡"),
+          caps.createCard ? el("button", { className: filter === "inbox" ? "mmcas-btn-primary" : "mmcas-btn-ghost", onClick: function () { setFilter("inbox"); } }, "收件箱") : null,
+          caps.backCard ? el("button", { className: "mmcas-btn-ghost", onClick: function () { var t = window.prompt("问题卡标题（简述要裁决或上报的问题）:", ""); if (!t || !t.trim()) return; var d = window.prompt("问题描述（上下文/证据）:", ""); apiCall("POST", "/api/backcard", { title: t.trim(), desc: (d || "").trim() }).then(function (r) { if (r && r.ok) { window.alert("已提交回程卡 " + r.id); load(); } else setErr((r && r.error) || "提交失败"); }); } }, "提交问题卡") : null,
           el("button", { className: "mmcas-btn-ghost", onClick: function () { load(true); }, title: "立即拉取 git 远端（coder/writer 的卡变更）并刷新看板" }, syncing ? "同步中…" : "刷新"),
           el("span", { className: "mmcas-sync", style: { marginLeft: "auto", fontSize: "11px", whiteSpace: "nowrap" } },
             ["modeler", "coder", "writer"].map(function (r) {
@@ -631,10 +1023,27 @@ window.__ModuleLoader__.load({
           el("div", { className: "mmcas-actions" },
             canAct && detailCard.status === "todo" && pendingDeps.length === 0 ? el("button", { className: "mmcas-btn-primary", onClick: function () { act(detailCard.id, { status: "doing" }); } }, "开始") : null,
             canAct && detailCard.status === "doing" ? el("button", { className: "mmcas-btn-primary", onClick: function () { act(detailCard.id, { status: "done" }); } }, "完成") : null,
+            canAct && detailCard.status === "doing" ? el("button", { className: "mmcas-btn-ghost", onClick: function () { reportCard(detailCard.id, "progress"); } }, "报告进展") : null,
+            canAct && detailCard.status === "doing" ? el("button", { className: "mmcas-btn-ghost", onClick: function () { var q = window.prompt("问题（一个具体问题）:", ""); if (q && q.trim()) reportCard(detailCard.id, "waiting", q.trim()); } }, "等待回答") : null,
+            canAct && detailCard.status === "doing" ? el("button", { className: "mmcas-btn-ghost", onClick: function () { reportCard(detailCard.id, "ready"); } }, "报告完成") : null,
+            detailCard.attention ? el("button", { className: "mmcas-btn-primary", onClick: function () { var a = window.prompt("回答 " + detailCard.attention.role + "：" + (detailCard.attention.question || ""), ""); if (a && a.trim()) reportCard(detailCard.id, "answer", null, a.trim()); } }, "回答") : null,
+            canAct && detailCard.status !== "done" ? el("button", { className: "mmcas-btn-ghost", onClick: function () {
+              var to = window.prompt("转交给（modeler|coder|writer）:", detailCard.owner === "coder" ? "modeler" : "coder");
+              if (!to || ["modeler", "coder", "writer"].indexOf(to) < 0) return;
+              if (to === detailCard.owner) { setErr("任务卡已属于 " + to); return; }
+              var reason = window.prompt("转交说明（可选）:", "");
+              if (reason === null) return;
+              apiCall("POST", "/api/tasks/handoff", { id: detailCard.id, to: to, reason: reason.trim() }).then(function (r) {
+                if (r && r.ok) {
+                  window.alert("已转交给 " + to + (r.notice && r.notice.ok ? "，已发送 handoff 通知" : "；通知未发出"));
+                  load(); setDetail(null);
+                } else setErr((r && r.error) || "转交失败");
+              });
+            } }, "转交") : null,
             canAct && detailCard.status === "doing" ? el("button", { className: "mmcas-btn-ghost", onClick: function () { act(detailCard.id, { status: "todo" }); } }, "退回待办") : null,
             canAct && detailCard.status === "done" ? el("button", { className: "mmcas-btn-ghost", onClick: function () { var rr = window.prompt("打回原因（必填）:", ""); if (rr && rr.trim()) { apiCall("PUT", "/api/tasks", { id: detailCard.id, status: "todo", reason: rr.trim() }).then(function (r) { if (r && r.ok) { if (r.warning) window.alert(r.warning); load(); setDetail(null); } else setErr((r && r.error) || "打回失败"); }); } } }, "打回（需填原因）") : null,
-            myRole === "modeler" && detailCard.origin && detailCard.status === "todo" ? el("button", { className: "mmcas-btn-primary", onClick: function () { var t = window.prompt("正式卡标题（默认沿用原题）:", detailCard.title || ""); if (!t || !t.trim()) return; apiCall("POST", "/api/tasks", { title: t.trim(), owner: "coder", priority: "P1", deps: [], desc: "由回程卡 " + detailCard.id + " 转入。\n\n" + (detailCard.body || "").slice(0, 300) }).then(function (r) { if (r && r.ok) { apiCall("PUT", "/api/tasks", { id: detailCard.id, status: "done" }).then(function () { load(); setDetail(null); }); } else setErr((r && r.error) || "转卡失败"); }); } }, "转正式卡") : null,
-            myRole === "modeler" && detailCard.status !== "done" ? el("button", { className: "mmcas-btn-danger", onClick: function () { var why = window.prompt("停止该方向（向 " + detailCard.owner + " 端发送紧急 stop，scope=" + detailCard.id + "）。原因/说明（可选）:", ""); if (why === null) return; apiCall("POST", "/api/notices", { to: detailCard.owner, kind: "stop", urgency: "urgent", scope: detailCard.id, body: (why || "").trim() || ("停止 " + detailCard.id + " 方向的后续工作") }).then(function (r) { if (r && r.ok) { window.alert("已发送停止指令 " + r.id); } else setErr((r && r.error) || "发送失败"); }); } }, "停止该方向") : null,
+            caps.createCard && detailCard.origin && detailCard.status === "todo" ? el("button", { className: "mmcas-btn-primary", onClick: function () { var t = window.prompt("正式卡标题（默认沿用原题）:", detailCard.title || ""); if (!t || !t.trim()) return; apiCall("POST", "/api/tasks", { title: t.trim(), owner: "coder", priority: "P1", deps: [], desc: "由回程卡 " + detailCard.id + " 转入。\n\n" + (detailCard.body || "").slice(0, 300) }).then(function (r) { if (r && r.ok) { apiCall("PUT", "/api/tasks", { id: detailCard.id, status: "done" }).then(function () { load(); setDetail(null); }); } else setErr((r && r.error) || "转卡失败"); }); } }, "转正式卡") : null,
+            caps.sendAnyPeer && detailCard.status !== "done" ? el("button", { className: "mmcas-btn-danger", onClick: function () { var why = window.prompt("停止该方向（向 " + detailCard.owner + " 端发送紧急 stop，scope=" + detailCard.id + "）。原因/说明（可选）:", ""); if (why === null) return; apiCall("POST", "/api/notices", { to: detailCard.owner, kind: "stop", urgency: "urgent", scope: detailCard.id, body: (why || "").trim() || ("停止 " + detailCard.id + " 方向的后续工作") }).then(function (r) { if (r && r.ok) { window.alert("已发送停止指令 " + r.id); } else setErr((r && r.error) || "发送失败"); }); } }, "停止该方向") : null,
             canAct && !editing ? el("button", { className: "mmcas-btn-ghost", onClick: function () { setForm({ title: detailCard.title || "", owner: detailCard.owner || "coder", priority: detailCard.priority || "P1", deps: depsOf(detailCard).join(","), desc: (detailCard.body || "").split("## 产出物")[0].replace("## 目标", "").trim() }); setEditing(true); } }, "编辑") : null,
             canAct ? el("button", { className: "mmcas-btn-danger", onClick: function () { del(detailCard.id); } }, "删除") : null,
             el("button", { className: "mmcas-btn-ghost", onClick: function () { setDetail(null); setEditing(false); } }, "关闭")
@@ -782,16 +1191,16 @@ window.__ModuleLoader__.load({
       var res = st && st.result;
       function proposeCard() {
         if (!res || !res.ok) return;
-        if (!window.confirm("根据指导报告创建候选任务卡？会以 todo 状态创建，需 Master 复核后再执行。")) return;
+        if (!window.confirm("根据指导报告创建候选任务卡？会以 todo 状态创建，需 captain 复核后再执行。")) return;
         var title = window.prompt("候选卡标题", "Guide建议：" + res.dimension + "（" + new Date().toLocaleDateString() + "）");
         if (!title) return;
         var owner = window.prompt("Owner（modeler|coder|writer）", "coder");
         if (!owner || ["modeler", "coder", "writer"].indexOf(owner) < 0) { setMsg("Owner 非法"); return; }
         var priority = window.prompt("优先级（P0|P1|P2）", "P1");
         if (!priority || ["P0", "P1", "P2"].indexOf(priority) < 0) { setMsg("优先级非法"); return; }
-        var desc = "来源：Guide 指导报告 " + (res.reportPath || "") + "\n建议：请 Master 复核后拆分/执行。";
+        var desc = "来源：Guide 指导报告 " + (res.reportPath || "") + "\n建议：请 captain 复核后拆分/执行。";
         apiCall("POST", "/api/tasks", { title: title, owner: owner, priority: priority, desc: desc }).then(function (r) {
-          if (r && r.ok) setMsg("已创建候选卡 " + r.id + "（todo，待 Master 复核）");
+          if (r && r.ok) setMsg("已创建候选卡 " + r.id + "（todo，待 captain 复核）");
           else setMsg((r && r.error) || "创建失败");
         }).catch(function (e) { setMsg(String(e)); });
       }
@@ -816,7 +1225,7 @@ window.__ModuleLoader__.load({
             el("button", { className: "mmcas-btn-mini", onClick: function () { setEdit({ endpoint: cfg.endpoint, model: cfg.model, protocol: cfg.protocol, maxFeeCny: cfg.maxFeeCny, apiKeyEnv: cfg.apiKeyEnv, apiKey: "" }); } }, "重置表单")),
           el("div", { className: "mmcas-empty" }, "写入 MMCAS guide.json（key 存 dsh .credentials.yaml）。建议使用比执行手更强的专家模型；默认本地桥 3220。Guide 只出方向/路线，不写代码/论文。")
         ) : null,
-        el("div", { className: "mmcas-sec" }, "发起指导（仅 Master）"),
+        el("div", { className: "mmcas-sec" }, "发起指导"),
         el("div", { className: "mmcas-row" },
           el("select", { className: "mmcas-select", style: { width: "170px", flex: "none" }, value: dim, onChange: function (e) { setDim(e.target.value); } },
             el("option", { value: "direction" }, "方向 / 关键路径"),
@@ -855,7 +1264,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    // ---------- 视图: 半交互终端（Master） ----------
+    // ---------- 视图: 半交互终端 ----------
     function TerminalRoom() {
       var _o = useState(""), out = _o[0], setOut = _o[1];
       var _s = useState(0), seq = _s[0], setSeq = _s[1];
@@ -914,7 +1323,7 @@ window.__ModuleLoader__.load({
         apiCall("POST", "/api/terminal/close", {}).then(function () { setRunning(false); });
       }
       return el(Fragment, null,
-        el("div", { className: "mmcas-sec" }, "终端（Master）· WebTTY"),
+        el("div", { className: "mmcas-sec" }, "终端 · WebTTY"),
         el("div", { className: "mmcas-empty" + (err ? " warn" : "") },
           (running ? "运行中" : "未运行") + " · " + (kind === "pty" ? "PTY" : "pipes") + " · " + (shell || "shell") + " · cwd " + (cwd || "—") +
           " · 命令审计写入本地 terminal-audit.log；PTY 支持 TAB/Ctrl+C"),
@@ -931,7 +1340,7 @@ window.__ModuleLoader__.load({
           el("button", { className: "mmcas-btn-ghost", onClick: openTerm }, running ? "重开" : "打开"),
           el("button", { className: "mmcas-btn-danger", disabled: !running, onClick: closeTerm }, "关闭")
         ),
-        el("div", { className: "mmcas-empty" }, "安全边界：仅 Master 可用；命令与时间写入本机审计日志；Slave 不开放入站终端。")
+        el("div", { className: "mmcas-empty" }, "安全边界：legacy 下仅 modeler，equal 模式全员可用；命令与时间写入本机审计日志；不开放入站终端。")
       );
     }
 
@@ -1018,14 +1427,452 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function SettingsRoom(props) {
+      var _r = useState(null), roles = _r[0], setRoles = _r[1];
+      var _sel = useState(""), roleSel = _sel[0], setRoleSel = _sel[1];
+      var _m = useState(""), msg = _m[0], setMsg = _m[1];
+      var _rel = useState(null), relay = _rel[0], setRelay = _rel[1];
+      var _st = useState(null), smState = _st[0], setSmState = _st[1];
+      var _a2a = useState(null), a2a = _a2a[0], setA2a = _a2a[1];
+      var _tok = useState(null), a2aTokens = _tok[0], setA2aTokens = _tok[1];
+      var _tokRole = useState("coder"), tokenRole = _tokRole[0], setTokenRole = _tokRole[1];
+      var _tokMsg = useState(""), tokenMsg = _tokMsg[0], setTokenMsg = _tokMsg[1];
+      var _mem = useState(null), members = _mem[0], setMembers = _mem[1];
+      var _tc = useState(null), teamCfg = _tc[0], setTeamCfg = _tc[1];
+      var _pv = useState(null), providers = _pv[0], setProviders = _pv[1];
+      var _ps = useState(""), providerSel = _ps[0], setProviderSel = _ps[1];
+      var _ms = useState(""), modelSel = _ms[0], setModelSel = _ms[1];
+      var _mc = useState(null), memCfg = _mc[0], setMemCfg = _mc[1];
+      var _mst = useState(null), memStats = _mst[0], setMemStats = _mst[1];
+      var _ad = useState(""), archiveDate = _ad[0], setArchiveDate = _ad[1];
+      var _am = useState(""), archiveMsg = _am[0], setArchiveMsg = _am[1];
+
+      function loadRoles() {
+        apiCall("GET", "/api/roles").then(function (r) {
+          if (r && r.ok) { setRoles(r); if (!roleSel) setRoleSel(r.activeRole || r.currentRole || "coder"); }
+        }).catch(function () {});
+        apiCall("GET", "/api/relay/status").then(function (r) { if (r && r.ok) setRelay(r); }).catch(function () {});
+        apiCall("GET", "/api/state").then(function (r) { if (r && r.ok) setSmState(r); }).catch(function () {});
+        apiCall("GET", "/api/a2a/status").then(function (r) { if (r && r.ok) setA2a(r); }).catch(function () {});
+        apiCall("GET", "/api/a2a/tokens").then(function (r) { if (r && r.ok) setA2aTokens(r); }).catch(function () {});
+        apiCall("GET", "/api/members").then(function (r) { if (r && r.ok) setMembers(r); }).catch(function () {});
+        apiCall("GET", "/api/team").then(function (r) { if (r && r.ok) setTeamCfg(r.team); }).catch(function () {});
+        apiCall("GET", "/api/providers").then(function (r) {
+          if (!r || !r.ok) return;
+          setProviders(r);
+          if (!providerSel && r.providers && r.providers[0]) {
+            setProviderSel(r.providers[0].id);
+            setModelSel((r.providers[0].models || [])[0] || "");
+          }
+        }).catch(function () {});
+        apiCall("GET", "/api/memory/config").then(function (r) { if (r && r.ok) setMemCfg(r.config); }).catch(function () {});
+      }
+      useEffect(function () { loadRoles(); }, []);
+
+      function applyRole() {
+        if (!roleSel) return;
+        if (!window.confirm("切换角色需要新会话并重启 dsh/MMCAS。继续切换到 " + roleSel + "？")) return;
+        apiCall("POST", "/api/roles/switch", { role: roleSel, force: false }).then(function (r) {
+          if (r && r.ok) { setMsg(r.note || "角色已切换"); loadRoles(); }
+          else setMsg((r && r.error) || "切换失败");
+        }).catch(function (e) { setMsg(String(e)); });
+      }
+      function doctor() {
+        apiCall("GET", "/api/transport/doctor").then(function (r) {
+          if (!r || r.error) { setMsg((r && r.error) || "体检失败"); return; }
+          var fail = (r.checks || []).filter(function (c) { return c.status === "fail"; });
+          var warn = (r.checks || []).filter(function (c) { return c.status === "warn"; });
+          setMsg((r.ok ? "传输体检通过" : "传输体检失败") + " · " + r.profile
+            + (fail.length ? " · 失败 " + fail.map(function (c) { return c.id; }).join(",") : "")
+            + (warn.length ? " · 提醒 " + warn.map(function (c) { return c.id; }).join(",") : ""));
+        }).catch(function (e) { setMsg(String(e)); });
+      }
+      function backup() {
+        apiCall("POST", "/api/relay/backup", {}).then(function (r) {
+          if (r && r.ok) setMsg("备份已导出：" + r.file);
+          else setMsg((r && r.error) || "备份失败");
+        }).catch(function (e) { setMsg(String(e)); });
+      }
+      function tokenAction(action) {
+        if (!tokenRole) return;
+        if (!window.confirm((action === "revoke" ? "吊销 " : "轮换 ") + tokenRole + " 的 A2A token？")) return;
+        apiCall("POST", "/api/a2a/tokens/" + action, { role: tokenRole }).then(function (r) {
+          if (r && r.ok) { setTokenMsg(action + " 成功：" + tokenRole); loadRoles(); }
+          else setTokenMsg((r && r.error) || "token 操作失败");
+        }).catch(function (e) { setTokenMsg(String(e)); });
+      }
+      function saveTeamPatch(patch) {
+        if (!teamCfg) { setMsg("team.json 尚未读取"); return; }
+        var next = JSON.parse(JSON.stringify(teamCfg));
+        Object.keys(patch).forEach(function (key) {
+          if (patch[key] && typeof patch[key] === "object" && !Array.isArray(patch[key])) {
+            next[key] = Object.assign({}, next[key] || {}, patch[key]);
+          } else next[key] = patch[key];
+        });
+        apiCall("POST", "/api/team", next).then(function (r) {
+          if (r && r.ok) { setTeamCfg(r.team); setMsg("团队设置已保存"); loadRoles(); }
+          else setMsg((r && r.error) || "团队设置保存失败");
+        }).catch(function (e) { setMsg(String(e)); });
+      }
+      function saveConnections() {
+        saveTeamPatch({
+          repo: (teamCfg && teamCfg.repo) || "",
+          tailscale: { enabled: !!(teamCfg && teamCfg.tailscale && teamCfg.tailscale.enabled) },
+          sync: { hint: !(teamCfg && teamCfg.sync && teamCfg.sync.hint === false) },
+          stage: { stallMin: Number(teamCfg && teamCfg.stage && teamCfg.stage.stallMin) || 30 },
+          transport: {
+            profile: teamCfg && teamCfg.transport ? teamCfg.transport.profile : "github-only",
+            relay: teamCfg && teamCfg.transport ? (teamCfg.transport.relay || {}) : {},
+            overrides: teamCfg && teamCfg.transport ? (teamCfg.transport.overrides || {}) : {},
+          },
+        });
+      }
+      function saveExperts() {
+        if (!teamCfg || !teamCfg.experts) { setMsg("team.json 尚未读取"); return; }
+        saveTeamPatch({ experts: JSON.parse(JSON.stringify(teamCfg.experts)) });
+      }
+      function savePermissions() {
+        saveTeamPatch({ permissions: { mode: teamCfg && teamCfg.permissions ? teamCfg.permissions.mode : "legacy" } });
+      }
+      function providerActive() {
+        if (!providers) return null;
+        return (providers.providers || []).filter(function (p) { return p.id === providerSel; })[0] || null;
+      }
+      function switchProvider(dryRun) {
+        if (!providerSel) { setMsg("请选择 API 来源"); return; }
+        apiCall("POST", "/api/providers/switch", { id: providerSel, model: modelSel, dryRun: !!dryRun }).then(function (r) {
+          if (r && r.ok) setMsg((dryRun ? "模型配置校验通过" : "模型配置已应用") + (r.out ? "：" + r.out : ""));
+          else setMsg((r && r.error) || "模型配置失败");
+        }).catch(function (e) { setMsg(String(e)); });
+      }
+      function saveMemory() {
+        if (!memCfg) return;
+        apiCall("PUT", "/api/memory/config", memCfg).then(function (r) {
+          if (r && r.ok) { setMemCfg(r.config); setMsg("记忆配置已保存"); }
+          else setMsg((r && r.error) || "记忆配置保存失败");
+        }).catch(function (e) { setMsg(String(e)); });
+      }
+      function loadMemoryStats() {
+        apiCall("GET", "/api/memory/stats?staleDays=30").then(function (r) {
+          if (r && r.ok) setMemStats(r);
+          else setMsg((r && r.error) || "记忆统计失败");
+        }).catch(function (e) { setMsg(String(e)); });
+      }
+      function archiveMemory() {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(archiveDate)) { setArchiveMsg("日期需为 YYYY-MM-DD"); return; }
+        apiCall("POST", "/api/memory/archive", { before: archiveDate, apply: false }).then(function (r) {
+          if (!r || !r.ok) { setArchiveMsg((r && r.error) || "归档预检失败"); return; }
+          var count = (r.items || []).length;
+          if (!window.confirm("将归档 " + count + " 个文件到 archive/，继续？")) return;
+          apiCall("POST", "/api/memory/archive", { before: archiveDate, apply: true }).then(function (r2) {
+            setArchiveMsg(r2 && r2.ok ? ("已归档 " + ((r2.items || []).length) + " 个文件") : ((r2 && r2.error) || "归档失败"));
+            if (r2 && r2.ok) loadMemoryStats();
+          }).catch(function (e) { setArchiveMsg(String(e)); });
+        }).catch(function (e) { setArchiveMsg(String(e)); });
+      }
+
+      var roleUi = el("div", { className: "mmcas-mem" },
+        el("div", { className: "mmcas-sec" }, "角色与预设"),
+        roles ? el("div", { className: "mmcas-sync" }, "当前面板角色 " + roles.currentRole + " · active " + roles.activeRole
+          + " · preset " + (roles.presets.length ? roles.presets.join(", ") : "未生成")
+          + (roles.versions && roles.versions[roles.activeRole] ? " · version " + (roles.versions[roles.activeRole].description || "") : "")) : el("div", { className: "mmcas-empty" }, "读取中…"),
+        el("div", { className: "mmcas-row" },
+          el("select", { className: "mmcas-select", value: roleSel, onChange: function (e) { setRoleSel(e.target.value); } },
+            (roles && roles.available ? roles.available : ["modeler", "coder", "writer"]).map(function (r) { return el("option", { key: r, value: r }, r); })
+          ),
+          el("button", { className: "mmcas-btn-primary", onClick: applyRole, disabled: !(roles && roles.canSwitch) }, "切换角色"),
+          el("span", { className: "mmcas-sync" }, roles && roles.canSwitch ? "需新会话 + 重启" : "需先生成三角色 preset")
+        ),
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-label" }, "角色模型"),
+          el("input", {
+            className: "mmcas-input",
+            value: ((teamCfg && teamCfg.roleModels) || {})[roleSel] || "",
+            placeholder: "留空=沿用 profile 默认模型",
+            onChange: function (e) {
+              var next = Object.assign({}, (teamCfg && teamCfg.roleModels) || {});
+              next[roleSel] = e.target.value;
+              setTeamCfg(Object.assign({}, teamCfg || {}, { roleModels: next }));
+            }
+          }),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { saveTeamPatch({ roleModels: (teamCfg && teamCfg.roleModels) || {} }); } }, "保存角色模型")
+        ),
+        roles && roles.note ? el("div", { className: "mmcas-sync" }, roles.note) : null
+      );
+      var relayUi = el("div", { className: "mmcas-mem" },
+        el("div", { className: "mmcas-sec" }, "传输与 relay"),
+        relay ? el("div", { className: "mmcas-sync" }, "profile " + relay.relay.profile
+          + " · relay " + (relay.relay.enabled ? (relay.relay.url || "已启用") : "未启用")
+          + (relay.backup ? " · 上次备份 " + relay.backup.at : "")) : el("div", { className: "mmcas-empty" }, "读取中…"),
+        el("div", { className: "mmcas-row" },
+          el("button", { className: "mmcas-btn-ghost", onClick: doctor }, "传输体检"),
+          el("button", { className: "mmcas-btn-ghost", onClick: backup }, "导出 relay 备份")
+        ),
+        el("div", { className: "mmcas-sync" }, "团队设置、成员认领、邀请码在“总控 → 团队设置”。")
+      );
+      var tc = teamCfg || {};
+      var tr = tc.transport || { profile: "github-only", relay: {} };
+      var ov = tr.overrides || {};
+      function setTransportOverride(key, value) {
+        var next = Object.assign({}, ov);
+        if (value === undefined || value === true) delete next[key];
+        else next[key] = value;
+        setTeamCfg(Object.assign({}, tc, { transport: Object.assign({}, tr, { overrides: next }) }));
+      }
+      var overrideKeys = [
+        ["github", "GitHub"],
+        ["tailscale", "Tailscale"],
+        ["a2a", "A2A"],
+        ["relay", "Relay"],
+        ["syncHint", "sync hint"]
+      ];
+      var connectionsUi = el("div", { className: "mmcas-mem" },
+        el("div", { className: "mmcas-sec" }, "Connections / 连接"),
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-label" }, "Repo"),
+          el("input", { className: "mmcas-input", value: tc.repo || "", placeholder: "git@github.com:org/team.git", onChange: function (e) { setTeamCfg(Object.assign({}, tc, { repo: e.target.value })); } })
+        ),
+        el("div", { className: "mmcas-row" },
+          el("label", { className: "mmcas-sync" },
+            el("input", { type: "checkbox", checked: !!(tc.tailscale && tc.tailscale.enabled), onChange: function (e) { setTeamCfg(Object.assign({}, tc, { tailscale: { enabled: e.target.checked } })); } }),
+            " 启用 Tailscale"
+          ),
+          el("select", { className: "mmcas-select", value: tr.profile || "github-only", onChange: function (e) { setTeamCfg(Object.assign({}, tc, { transport: Object.assign({}, tr, { profile: e.target.value }) })); } },
+            el("option", { value: "github-only" }, "仅 GitHub"),
+            el("option", { value: "tailscale-hybrid" }, "Tailscale 混合"),
+            el("option", { value: "relay-hybrid" }, "Relay 混合"),
+            el("option", { value: "relay-only" }, "仅 Relay（实验性）")
+          )
+        ),
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-label" }, "Relay"),
+          el("input", { className: "mmcas-input", value: (tr.relay && tr.relay.url) || "", placeholder: "ssh://relay-host/path 或 file://C:/path", onChange: function (e) { setTeamCfg(Object.assign({}, tc, { transport: Object.assign({}, tr, { relay: Object.assign({}, tr.relay || {}, { url: e.target.value }) }) })); } })
+        ),
+        el("div", { className: "mmcas-sec" }, "高级覆盖（默认继承 preset）"),
+        el("div", { className: "mmcas-row" },
+          overrideKeys.map(function (pair) {
+            var key = pair[0];
+            return el("label", { className: "mmcas-sync", key: key },
+              el("input", { type: "checkbox", checked: ov[key] !== false, onChange: function (e) { setTransportOverride(key, e.target.checked ? undefined : false); } }),
+              " " + pair[1]
+            );
+          })
+        ),
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-label" }, "事实源"),
+          el("select", { className: "mmcas-select", value: ov.factSource || tr.factSource || "github", onChange: function (e) { setTransportOverride("factSource", e.target.value); } },
+            el("option", { value: "github" }, "github"),
+            el("option", { value: "relay" }, "relay")
+          ),
+          el("span", { className: "mmcas-label" }, "快路径"),
+          el("select", { className: "mmcas-select", value: ov.fastPath || tr.fastPath || "none", onChange: function (e) { setTransportOverride("fastPath", e.target.value); } },
+            el("option", { value: "none" }, "none"),
+            el("option", { value: "a2a" }, "a2a"),
+            el("option", { value: "relay" }, "relay")
+          )
+        ),
+        el("div", { className: "mmcas-row" },
+          el("label", { className: "mmcas-sync" },
+            el("input", { type: "checkbox", checked: !(tc.sync && tc.sync.hint === false), onChange: function (e) { setTeamCfg(Object.assign({}, tc, { sync: { hint: e.target.checked } })); } }),
+            " sync hint"
+          ),
+          el("span", { className: "mmcas-label" }, "停摆阈值(分)"),
+          el("input", { className: "mmcas-input", style: { width: "80px", flex: "none" }, value: (tc.stage && tc.stage.stallMin) || 30, onChange: function (e) { setTeamCfg(Object.assign({}, tc, { stage: { stallMin: Number(e.target.value) || 30 } })); } })
+        ),
+        el("div", { className: "mmcas-sync" },
+          "A2A " + (a2a && a2a.running ? "on" : "off") + (a2a && a2a.peers ? " / peers " + Object.keys(a2a.peers).length : "")
+          + " · sync " + ((smState && smState.sync && smState.sync.note) || "未知")),
+        el("div", { className: "mmcas-row" },
+          el("button", { className: "mmcas-btn-primary", onClick: saveConnections }, "保存连接"),
+          el("button", { className: "mmcas-btn-ghost", onClick: doctor }, "传输体检"),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { if (props.onOpen) props.onOpen("overview"); } }, "成员/邀请")
+        )
+      );
+      var ex = tc.experts || {};
+      var exHa = ex.ha || {};
+      var exGuide = ex.guide || {};
+      var exReviewer = ex.reviewer || {};
+      function setExpertModeField(mode, key, value) {
+        var item = Object.assign({}, ex[mode] || {});
+        item[key] = value;
+        var next = Object.assign({}, ex);
+        next[mode] = item;
+        setTeamCfg(Object.assign({}, tc, { experts: next }));
+      }
+      var expertUi = el("div", { className: "mmcas-mem" },
+        el("div", { className: "mmcas-sec" }, "Experts / 专家"),
+        el("div", { className: "mmcas-sync" },
+          smState && smState.experts
+            ? "当前 host " + (smState.experts.host || "-") + " · mode " + (smState.experts.mode || "off")
+              + " · " + (smState.experts.isHost ? "本机" : "远端")
+              + (smState.experts.pending ? " · 待处理 " + smState.experts.pending : "")
+            : "未读取"),
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-label" }, "宿主"),
+          el("select", { className: "mmcas-select", value: ex.host || "", onChange: function (e) { setTeamCfg(Object.assign({}, tc, { experts: Object.assign({}, ex, { host: e.target.value }) })); } },
+            el("option", { value: "" }, "未指定"),
+            ["modeler", "coder", "writer"].map(function (r) { return el("option", { key: r, value: r }, r); })
+          ),
+          el("span", { className: "mmcas-label" }, "模式"),
+          el("select", { className: "mmcas-select", value: ex.mode || "observe", onChange: function (e) { setTeamCfg(Object.assign({}, tc, { experts: Object.assign({}, ex, { mode: e.target.value }) })); } },
+            el("option", { value: "off" }, "off"),
+            el("option", { value: "observe" }, "observe"),
+            el("option", { value: "notify" }, "notify"),
+            el("option", { value: "auto" }, "auto")
+          )
+        ),
+        el("div", { className: "mmcas-row" },
+          el("label", { className: "mmcas-sync" },
+            el("input", { type: "checkbox", checked: exHa.enabled === true, onChange: function (e) { setTeamCfg(Object.assign({}, tc, { experts: Object.assign({}, ex, { ha: Object.assign({}, exHa, { enabled: e.target.checked }) }) })); } }),
+            " 跨宿主 HA"
+          ),
+          el("input", { className: "mmcas-input", value: (exHa.candidates || []).join(","), placeholder: "候选宿主，如 coder,modeler", onChange: function (e) { setTeamCfg(Object.assign({}, tc, { experts: Object.assign({}, ex, { ha: Object.assign({}, exHa, { candidates: e.target.value.split(",").map(function (x) { return x.trim(); }).filter(Boolean) }) }) })); } })
+        ),
+        el("div", { className: "mmcas-row" },
+          el("label", { className: "mmcas-sync" },
+            el("input", { type: "checkbox", checked: exGuide.enabled === true, onChange: function (e) { setExpertModeField("guide", "enabled", e.target.checked); } }),
+            " Guide"
+          ),
+          el("span", { className: "mmcas-label" }, "日预算¥"),
+          el("input", { className: "mmcas-input", style: { width: "80px", flex: "none" }, value: exGuide.dailyBudgetCny === undefined ? 50 : exGuide.dailyBudgetCny, onChange: function (e) { setExpertModeField("guide", "dailyBudgetCny", Number(e.target.value) || 0); } }),
+          el("span", { className: "mmcas-label" }, "触发器"),
+          el("input", { className: "mmcas-input", value: (exGuide.triggers || []).join(","), placeholder: "card.created:P0,deps.changed", onChange: function (e) { setExpertModeField("guide", "triggers", e.target.value.split(",").map(function (x) { return x.trim(); }).filter(Boolean)); } })
+        ),
+        el("div", { className: "mmcas-row" },
+          el("label", { className: "mmcas-sync" },
+            el("input", { type: "checkbox", checked: exReviewer.enabled === true, onChange: function (e) { setExpertModeField("reviewer", "enabled", e.target.checked); } }),
+            " Reviewer"
+          ),
+          el("span", { className: "mmcas-label" }, "日预算¥"),
+          el("input", { className: "mmcas-input", style: { width: "80px", flex: "none" }, value: exReviewer.dailyBudgetCny === undefined ? 30 : exReviewer.dailyBudgetCny, onChange: function (e) { setExpertModeField("reviewer", "dailyBudgetCny", Number(e.target.value) || 0); } }),
+          el("span", { className: "mmcas-label" }, "触发器"),
+          el("input", { className: "mmcas-input", value: (exReviewer.triggers || []).join(","), placeholder: "card.done:model,card.rework", onChange: function (e) { setExpertModeField("reviewer", "triggers", e.target.value.split(",").map(function (x) { return x.trim(); }).filter(Boolean)); } })
+        ),
+        el("div", { className: "mmcas-row" },
+          el("button", { className: "mmcas-btn-primary", onClick: saveExperts }, "保存专家设置"),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { if (props.onOpen) props.onOpen("guide"); } }, "指导室 / 预算"),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { if (props.onOpen) props.onOpen("audit"); } }, "审核室 / 预算")
+        )
+      );
+      var activeProvider = providerActive();
+      var modelsUi = el("div", { className: "mmcas-mem" },
+        el("div", { className: "mmcas-sec" }, "Models / 模型来源"),
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-label" }, "API 来源"),
+          el("select", {
+            className: "mmcas-select",
+            value: providerSel || "",
+            onChange: function (e) {
+              var id = e.target.value;
+              setProviderSel(id);
+              var p = ((providers && providers.providers) || []).filter(function (x) { return x.id === id; })[0];
+              setModelSel((p && p.models && p.models[0]) || "");
+            }
+          },
+            ((providers && providers.providers) || []).map(function (p) { return el("option", { key: p.id, value: p.id }, p.id + " · " + (p.name || "")); })
+          ),
+          el("span", { className: "mmcas-label" }, "模型"),
+          el("select", { className: "mmcas-select", value: modelSel || "", onChange: function (e) { setModelSel(e.target.value); } },
+            ((activeProvider && activeProvider.models) || []).map(function (m) { return el("option", { key: m, value: m }, m); })
+          )
+        ),
+        el("div", { className: "mmcas-sync" },
+          (activeProvider ? ("endpoint " + (activeProvider.base_url || "-") + " · key " + (activeProvider.hasKey ? "已配置" : "未配置")) : "providers.yaml 未读取")
+          + " · Guide " + (((smState && smState.team && smState.team.experts && smState.team.experts.guide) || {}).model || "未配置")
+          + " · Reviewer " + (((smState && smState.team && smState.team.experts && smState.team.experts.reviewer) || {}).model || "未配置")),
+        el("div", { className: "mmcas-row" },
+          el("button", { className: "mmcas-btn-primary", onClick: function () { switchProvider(false); }, disabled: !providerSel }, "应用模型配置"),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { switchProvider(true); }, disabled: !providerSel }, "校验（dry-run）"),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { if (props.onOpen) props.onOpen("guide"); } }, "配置 Guide"),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { if (props.onOpen) props.onOpen("audit"); } }, "配置 Reviewer")
+        )
+      );
+      var securityUi = el("div", { className: "mmcas-mem" },
+        el("div", { className: "mmcas-sec" }, "Security / 安全与成员"),
+        el("div", { className: "mmcas-sync" },
+          "能力 " + Object.keys((smState && smState.capabilities) || {}).filter(function (k) { return smState.capabilities[k] === true; }).join(",")
+          + (members && members.roster ? " · 成员 " + members.roster.members.length : "")
+          + (smState && smState.remote && smState.remote.leases ? " · remote lease " + smState.remote.leases.length : "")),
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-label" }, "权限模式"),
+          el("select", { className: "mmcas-select", value: (tc.permissions && tc.permissions.mode) || "legacy", onChange: function (e) { setTeamCfg(Object.assign({}, tc, { permissions: Object.assign({}, tc.permissions || {}, { mode: e.target.value }) })); } },
+            el("option", { value: "legacy" }, "legacy"),
+            el("option", { value: "equal" }, "equal")
+          ),
+          el("button", { className: "mmcas-btn-primary", onClick: savePermissions }, "保存权限"),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { if (props.onOpen) props.onOpen("overview"); } }, "成员/邀请")
+        ),
+        a2aTokens ? el("div", { className: "mmcas-row" },
+          el("select", { className: "mmcas-select", value: tokenRole, onChange: function (e) { setTokenRole(e.target.value); } },
+            ["modeler", "coder", "writer", "guide", "reviewer"].map(function (r) { return el("option", { key: r, value: r }, r); })
+          ),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { tokenAction("rotate"); } }, "轮换 token"),
+          el("button", { className: "mmcas-btn-danger", onClick: function () { tokenAction("revoke"); } }, "吊销 token"),
+          el("span", { className: "mmcas-sync" }, "已配 " + (a2aTokens.roles || []).join(","))
+        ) : null,
+        tokenMsg ? el("div", { className: "mmcas-sync" }, tokenMsg) : null
+      );
+      var mc = memCfg || { provider: "hash", endpoint: "", model: "", apiKeyEnv: "", dim: 0, batchSize: 0, timeoutMs: 0, maxChars: 0 };
+      var memoryUi = el("div", { className: "mmcas-mem" },
+        el("div", { className: "mmcas-sec" }, "Memory / 记忆与水印"),
+        el("div", { className: "mmcas-sync" }, "上下文会话 " + (((smState && smState.tokens) || []).length) + " 个；索引缓存于 MMCAS_HOME，不随 git 同步。"),
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-label" }, "向量"),
+          el("select", { className: "mmcas-select", value: mc.provider || "hash", onChange: function (e) { setMemCfg(Object.assign({}, mc, { provider: e.target.value })); } },
+            el("option", { value: "hash" }, "本地 hash/TF-IDF"),
+            el("option", { value: "openai" }, "OpenAI 兼容 embeddings")
+          )
+        ),
+        mc.provider === "openai" ? el("div", null,
+          el("div", { className: "mmcas-row" },
+            el("span", { className: "mmcas-label" }, "Endpoint"),
+            el("input", { className: "mmcas-input", value: mc.endpoint || "", placeholder: "https://api.example.com/v1/embeddings", onChange: function (e) { setMemCfg(Object.assign({}, mc, { endpoint: e.target.value })); } })
+          ),
+          el("div", { className: "mmcas-row" },
+            el("span", { className: "mmcas-label" }, "Model"),
+            el("input", { className: "mmcas-input", value: mc.model || "", onChange: function (e) { setMemCfg(Object.assign({}, mc, { model: e.target.value })); } }),
+            el("span", { className: "mmcas-label" }, "Dim"),
+            el("input", { className: "mmcas-input", style: { width: "80px", flex: "none" }, value: mc.dim || 0, onChange: function (e) { setMemCfg(Object.assign({}, mc, { dim: Number(e.target.value) || 0 })); } })
+          ),
+          el("div", { className: "mmcas-row" },
+            el("span", { className: "mmcas-label" }, "Key Env"),
+            el("input", { className: "mmcas-input", value: mc.apiKeyEnv || "", placeholder: "EMBEDDINGS_API_KEY", onChange: function (e) { setMemCfg(Object.assign({}, mc, { apiKeyEnv: e.target.value })); } })
+          )
+        ) : null,
+        el("div", { className: "mmcas-row" },
+          el("button", { className: "mmcas-btn-primary", onClick: saveMemory }, "保存记忆配置"),
+          el("button", { className: "mmcas-btn-ghost", onClick: loadMemoryStats }, "索引统计"),
+          el("button", { className: "mmcas-btn-ghost", onClick: function () { if (props.onOpen) props.onOpen("memory"); } }, "打开共享记忆")
+        ),
+        memStats ? el("div", { className: "mmcas-sync" }, "docs " + (memStats.docs === undefined ? "-" : memStats.docs) + " · stale " + (memStats.staleDocs === undefined ? "-" : memStats.staleDocs) + " · oldest " + (memStats.oldestDate || "-")) : null,
+        el("div", { className: "mmcas-row" },
+          el("span", { className: "mmcas-label" }, "归档日期"),
+          el("input", { className: "mmcas-input", value: archiveDate, placeholder: "YYYY-MM-DD", onChange: function (e) { setArchiveDate(e.target.value); } }),
+          el("button", { className: "mmcas-btn-ghost", onClick: archiveMemory }, "归档旧记忆")
+        ),
+        archiveMsg ? el("div", { className: "mmcas-sync" }, archiveMsg) : null
+      );
+      return el(Fragment, null,
+        roleUi,
+        relayUi,
+        connectionsUi,
+        expertUi,
+        modelsUi,
+        securityUi,
+        memoryUi,
+        msg ? el("div", { className: "mmcas-sync" }, msg) : null
+      );
+    }
+
     // ---------- 抽屉壳 ----------
     function Drawer(props) {
-      var title = props.panel === "overview" ? "总控" : props.panel === "board" ? "任务看板" : props.panel === "audit" ? "审核室" : props.panel === "guide" ? "指导室" : props.panel === "terminal" ? "终端" : "共享记忆";
+      var title = props.panel === "overview" ? "总控" : props.panel === "board" ? "任务看板" : props.panel === "audit" ? "审核室" : props.panel === "guide" ? "指导室" : props.panel === "terminal" ? "终端" : props.panel === "settings" ? "设置" : "共享记忆";
       var body = props.panel === "overview" ? el(Overview)
         : props.panel === "board" ? el(Board)
         : props.panel === "audit" ? el(AuditRoom)
         : props.panel === "guide" ? el(GuideRoom)
         : props.panel === "terminal" ? el(TerminalRoom)
+        : props.panel === "settings" ? el(SettingsRoom, { onOpen: props.onOpen })
         : el(Memory);
       return el(Fragment, null,
         el("div", { className: "mmcas-mask", onClick: props.onClose }),
@@ -1072,6 +1919,9 @@ window.__ModuleLoader__.load({
       if (kind === "terminal") return el(Fragment, null,
         el("rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }),
         el("path", { d: "M7 9l3 3-3 3M13 15h4" }));
+      if (kind === "settings") return el(Fragment, null,
+        el("circle", { cx: "12", cy: "12", r: "3" }),
+        el("path", { d: "M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" }));
       return el(Fragment, null,
         el("rect", { x: "4", y: "5", width: "16", height: "10", rx: "2" }),
         el("path", { d: "M8 19h8M12 15v4" }));
@@ -1080,11 +1930,13 @@ window.__ModuleLoader__.load({
     function TriggerGroup() {
       var _p = useState(null), panel = _p[0], setPanel = _p[1];
       var _r = useState("modeler"), role = _r[0], setRole = _r[1];
+      var _cap = useState(null), capsState = _cap[0], setCapsState = _cap[1];
 
       useEffect(function () {
-        // 读角色：Master 显示总控+看板+记忆；Slave 仅看板+记忆
+        // 读角色与能力位：按钮可见性由 team.json/legacy 决定
         fetch(API + "/api/state").then(function (r) { return r.json(); }).then(function (s) {
           if (s && s.role) setRole(s.role);
+          if (s && s.capabilities) setCapsState(s.capabilities);
         }).catch(function () {});
       }, []);
 
@@ -1123,13 +1975,16 @@ window.__ModuleLoader__.load({
         });
       };
 
-      // 角色感知：全员四按钮（总控/看板/记忆/审核室）；指导室仅 Master（控制专家模型成本）
+      // 能力感知：全员四按钮（总控/看板/记忆/审核室）；指导室/终端由能力位控制
+      var triggerCaps = capsOf({ capabilities: capsState, role: role });
       var buttons = [btn("overview", "总控"), btn("board", "任务看板"), btn("memory", "共享记忆"), btn("audit", "审核室")];
-      if (role === "modeler") buttons.push(btn("guide", "指导室"), btn("terminal", "终端"));
+      if (triggerCaps.requestGuide) buttons.push(btn("guide", "指导室"));
+      if (triggerCaps.terminal) buttons.push(btn("terminal", "终端"));
+      buttons.push(btn("settings", "设置"));
 
       return el(Fragment, null,
         el("div", { className: "mmcas-wrap", "data-mmcas-btns": "1" }, buttons),
-        panel ? el(Drawer, { panel: panel, onClose: function () { setPanel(null); } }) : null
+        panel ? el(Drawer, { panel: panel, onOpen: openPanel, onClose: function () { setPanel(null); } }) : null
       );
     }
 

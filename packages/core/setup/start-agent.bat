@@ -13,6 +13,14 @@ if errorlevel 1 (
 )
 :: 先确保 PackyAPI Codex 桥接服务在跑（失败不阻塞 dsh 启动）
 call "%~dp0start-bridge.bat" >nul 2>&1
+:: DSH 由用户安装官方版本；这里只检测，不自动安装
+call dsh --version >nul 2>&1
+if errorlevel 1 (
+  echo [mmcas] 未找到 dsh CLI。请先安装官方 DeepSeek Harness CLI，
+  echo [mmcas] 或改用 MMCAS-Desktop 启动桌面端。
+  pause
+  exit /b 1
+)
 :: v1.2 T5.5：3080 端口健康检查——已有实例时清晰提示（杜绝闪退无解释）
 curl -s -o nul -w "%%{http_code}" -m 2 http://127.0.0.1:3080 | findstr /r "^2 ^401" >nul
 if not errorlevel 1 (

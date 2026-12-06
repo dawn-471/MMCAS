@@ -42,7 +42,7 @@ function freePort() {
 async function waitFor(fn, timeoutMs = 3000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    const value = fn();
+    const value = await fn();
     if (value) return value;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -91,8 +91,8 @@ const panel = apply(ctx, {
   },
 });
 
-const ready = await waitFor(() => {
-  const state = panel.collectState();
+const ready = await waitFor(async () => {
+  const state = await panel.collectState();
   return state.a2a.running ? state.a2a : null;
 });
 check('AP1 面板 A2A 已启动', !!ready, ready ? ready.bind + ':' + ready.port : 'not running');

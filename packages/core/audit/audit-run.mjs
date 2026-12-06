@@ -275,6 +275,7 @@ function scrub(text, rules) {
 
 // ---------- 3. 组装 + 估算 ----------
 const instructionCandidates = [
+  path.join(mmcasHome(), 'prompts', MODE, `${dimension}.md`),
   path.join(HERE, '..', '..', ROLE_DIR, 'instructions', `${dimension}.md`),
   path.join(HERE, 'instructions', `${dimension}.md`),
 ];

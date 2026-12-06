@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual, createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { A2A_VERSION, ROLES, isUrgent, validateMessage } from './a2a-protocol.mjs';
@@ -47,15 +47,19 @@ function readBody(req, maxBytes) {
 export function createA2AServer(options = {}) {
   const role = String(options.role || '');
   if (!ROLES.includes(role)) throw new Error('非法 A2A role: ' + role);
+  const localRoles = new Set([role, ...(Array.isArray(options.roles) ? options.roles : [])]);
   const token = String(options.token || '');
   const tokens = (options.tokens && typeof options.tokens === 'object') ? options.tokens : {};
-  if (!token && !Object.keys(tokens).length && !options.allowNoToken) throw new Error('缺少 A2A token');
+  const tokenHashes = (options.tokenHashes && typeof options.tokenHashes === 'object') ? options.tokenHashes : {};
+  if (!token && !Object.keys(tokens).length && !Object.keys(tokenHashes).length && !options.allowNoToken) throw new Error('缺少 A2A token');
   const bind = String(options.bind || '127.0.0.1');
   const port = Number(options.port === undefined ? 19400 : options.port);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('非法 A2A 端口: ' + options.port);
   const stateFile = options.stateFile ? String(options.stateFile) : '';
   const maxBodyBytes = Math.max(1024, Number(options.maxBodyBytes || 65536));
   const rateLimitPerMin = Math.max(1, Number(options.rateLimitPerMin || 120));
+  const maxQueueDepth = Math.max(1, Number(options.maxQueueDepth || 500));
+  let inFlight = 0;
   const onMessage = typeof options.onMessage === 'function' ? options.onMessage : async () => true;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const ipToRole = {};
@@ -113,12 +117,16 @@ export function createA2AServer(options = {}) {
   }
 
   function authRole(req) {
-    if (!token && !Object.keys(tokens).length && options.allowNoToken) return '*';
+    if (!token && !Object.keys(tokens).length && !Object.keys(tokenHashes).length && options.allowNoToken) return '*';
     const header = String(req.headers.authorization || '');
     const got = header.startsWith('Bearer ') ? header.slice(7) : String(req.headers['x-mmcas-token'] || '');
     if (token && safeEqual(got, token)) return '*';
     for (const [tokenRole, value] of Object.entries(tokens)) {
       if (safeEqual(got, value)) return tokenRole;
+    }
+    if (got) {
+      const hash = createHash('sha256').update(got).digest('hex');
+      if (tokenHashes[hash]) return String(tokenHashes[hash]);
     }
     return null;
   }
@@ -194,7 +202,7 @@ export function createA2AServer(options = {}) {
         state.rejected++;
         return sendJson(res, checked.code, { ok: false, error: checked.error });
       }
-      if (msg.to !== role && msg.to !== 'all') {
+      if (!localRoles.has(msg.to) && msg.to !== 'all') {
         state.rejected++;
         return sendJson(res, 403, { ok: false, error: '消息不是发给本端（to=' + msg.to + '）' });
       }
@@ -217,6 +225,12 @@ export function createA2AServer(options = {}) {
         seen.delete(first);
       }
       saveSeen();
+      if (inFlight >= maxQueueDepth) {
+        state.rejected++;
+        res.setHeader('Retry-After', '5');
+        return sendJson(res, 503, { ok: false, id: msg.id, delivered: false, retryAfter: 5, error: '接收队列已满' });
+      }
+      inFlight++;
       try {
         const delivered = await onMessage(msg, { ip, urgent: isUrgent(msg) });
         if (!delivered) {
@@ -228,6 +242,8 @@ export function createA2AServer(options = {}) {
         state.failures++;
         state.lastError = String(err.message || err).slice(0, 200);
         return sendJson(res, 503, { ok: false, id: msg.id, delivered: false, error: state.lastError });
+      } finally {
+        inFlight--;
       }
       state.accepted++;
       state.lastAt = new Date().toISOString();
@@ -253,6 +269,7 @@ export function createA2AServer(options = {}) {
       lastFrom: state.lastFrom,
       lastError: state.lastError,
       startedAt: state.startedAt,
+      backpressure: { inFlight, maxQueueDepth },
     };
   }
 

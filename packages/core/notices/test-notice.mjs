@@ -70,6 +70,16 @@ console.log('\n[N5/N6] list 与 ack 流转');
   check('N6 pending 归零', /0 条消息/.test(r.out));
 }
 
+console.log('\n[N7] 专家角色 to/from');
+{
+  let r = run(['send', D, '--to', 'reviewer', '--body', '{"dimension":"model","cardId":"T-001"}', '--from', 'coder', '--scope', 'T-001']);
+  check('N7 to=reviewer 允许', r.code === 0 && /已发送/.test(r.out), r.out);
+  r = run(['send', D, '--to', 'guide', '--body', '方向', '--from', 'guide']);
+  check('N7 from=guide 允许', r.code === 0 && /已发送/.test(r.out), r.out);
+  r = run(['send', D, '--to', 'writer', '--body', 'x', '--from', 'nobody']);
+  check('N7 非法 from 被拒', r.code !== 0 && /非法/.test(r.out), r.out.slice(0, 50));
+}
+
 console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');
 try { rmSync(ROOT, { recursive: true, force: true }); } catch {}
 process.exit(fail === 0 ? 0 : 1);

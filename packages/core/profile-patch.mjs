@@ -139,6 +139,10 @@ export function setEntryConfigScalars(text, id, scalars) {
     const re = new RegExp(`^    ${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*:`);
     let found = -1;
     for (let i = cfg.start + 1; i < cfg.end; i++) if (re.test(lines[i])) { found = i; break; }
+    if (value === undefined) {
+      if (found >= 0) { lines.splice(found, 1); cfg.end -= 1; }
+      continue;
+    }
     const line = `    ${key}: ${yamlScalar(value)}`;
     if (found >= 0) lines[found] = line;
     else {

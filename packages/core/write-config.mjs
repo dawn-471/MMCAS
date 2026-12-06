@@ -17,6 +17,7 @@ import {
   ensureProfileScaffold, mergeProfileManifest, ensureProfileLink, upsertEntry, getEntry,
   setEntryConfigScalars, setEntryConfigBlock, writeText, readText, indentLines, yamlScalar, repairBrokenLinks,
 } from './profile-patch.mjs';
+import { applyRolePresets } from './write-role-presets.mjs';
 
 function arg(name) {
   const i = process.argv.indexOf(`--${name}`);
@@ -36,6 +37,8 @@ const syncCfg = {
   pullIntervalSec: 60,
   authorName: `mmcas-${ROLE}`,
   authorEmail: `${ROLE}@mmcas.local`,
+  role: ROLE,
+  mmcasHome: (process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas')).replace(/\\/g, '/'),
   remote: 'origin',
   branch: 'main',
   logDir: path.join(BASE, 'logs').replace(/\\/g, '/'),
@@ -61,7 +64,13 @@ if (existsSync(akFile)) {
 //      pkg/core/standard-preset-021.yml（compaction 参数沿用 v1.2 档 0.7/8192）。
 //    - system-prompt 用 personaPrefix/personaSuffix 兜底；ui-agent-preset 关闭（单一人格）。
 //    - profile patch 采用合并写入：dsh 0.2.x 把模型/插件等设置存在这里，重跑 setup 不能覆盖。
-const roleFile = path.join(BASE, 'pkg', 'core', 'role.md');
+const roleRoot = path.join(BASE, 'pkg', 'core', 'roles', ROLE);
+const roleFile = existsSync(path.join(roleRoot, 'role.md'))
+  ? path.join(roleRoot, 'role.md')
+  : path.join(BASE, 'pkg', 'core', 'role.md');
+const skillsRoot = existsSync(path.join(roleRoot, 'skills'))
+  ? path.join(roleRoot, 'skills')
+  : path.join(BASE, 'pkg', 'core', 'skills');
 const panelPkg = path.join(BASE, 'pkg', 'plugins', 'dsh-panel-mmcas');
 const workspace = path.join(BASE, 'workspace');
 const coreDir = path.join(BASE, 'pkg', 'core');
@@ -75,6 +84,9 @@ const panelScalars = {
   role: ROLE,
   coreDir: coreDir.replace(/\\/g, '/'),
   a2aPort: A2A_PORT,
+  // Legacy profiles may still carry the old desktop panel port; the panel now
+  // uses the same-origin /mmcas route, so remove the stale key on upgrade.
+  port: undefined,
 };
 const MMCAS_HOME = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
 const IS_MMCAS_HOME = path.resolve(DSH_HOME).toLowerCase().startsWith(path.resolve(MMCAS_HOME).toLowerCase());
@@ -112,17 +124,15 @@ function presetBlock(roleText, presetTpl) {
     plugins,
   ].join('\n');
 }
-function panelBlock(workspaceDir, role, port) {
-  const lines = [
+function panelBlock(workspaceDir, role) {
+  return [
     '- id: mmcas-panel',
     '  config:',
     `    workspaceDir: ${yamlScalar(workspaceDir.replace(/\\/g, '/'))}`,
     `    role: ${yamlScalar(role)}`,
     `    coreDir: ${yamlScalar(coreDir.replace(/\\/g, '/'))}`,
     `    a2aPort: ${A2A_PORT}`,
-  ];
-  if (port) lines.push(`    port: ${Number(port)}`);
-  return lines.join('\n');
+  ].join('\n');
 }
 function mergeMcasEntries(profileDir, blocks, roleText, options = {}) {
   ensureProfileScaffold(profileDir, options);
@@ -169,8 +179,8 @@ function provisionDesktop(webPatch, roleText) {
   patch = upsertEntry(patch, 'ui-agent-preset', '- id: ui-agent-preset\n  disabled: true');
   const preset = getEntry(webPatch, 'preset-standard');
   if (preset) patch = upsertEntry(patch, 'preset-standard', preset);
-  if (!getEntry(patch, 'mmcas-panel')) patch = upsertEntry(patch, 'mmcas-panel', panelBlock(workspace, ROLE, 19398));
-  patch = setEntryConfigScalars(patch, 'mmcas-panel', { ...panelScalars, port: 19398 });
+  if (!getEntry(patch, 'mmcas-panel')) patch = upsertEntry(patch, 'mmcas-panel', panelBlock(workspace, ROLE));
+  patch = setEntryConfigScalars(patch, 'mmcas-panel', panelScalars);
   // 首次装配桌面 profile 时补齐 provider/model；已有值不覆盖。
   for (const id of ['llm-deepseek', 'agent-default-model', 'llm-pi-ai']) {
     if (getEntry(patch, id)) continue;
@@ -178,7 +188,7 @@ function provisionDesktop(webPatch, roleText) {
     if (block) patch = upsertEntry(patch, id, block);
   }
   writeText(path.join(desktopProfile, 'cordis.patch.yml'), patch);
-  console.log('[mmcas] 桌面 profile 已更新（mmcas-panel.port=19398；用 start-desktop.bat 启动）');
+  console.log('[mmcas] 桌面 profile 已更新（面板走 dsh-app:///mmcas 同源路由，无需端口配置；用 start-desktop.bat 启动）');
 }
 
 if (existsSync(roleFile) && existsSync(panelPkg)) {
@@ -202,6 +212,22 @@ if (existsSync(roleFile) && existsSync(panelPkg)) {
   const webPatch = mergeMcasEntries(webProfile, blocks, roleText, { name: 'dsh-profile-web' });
   console.log('[mmcas] dsh web 配置已合并（0.2.1 preset 适配版）');
   provisionDesktop(webPatch, roleText);
+  if (process.env.MMCAS_MULTI_PRESET === '1') {
+    const rolesDir = path.join(BASE, 'pkg', 'core', 'roles');
+    const profiles = ['web'];
+    if (existsSync(path.join(DSH_HOME, 'profiles', 'desktop', 'cordis.patch.yml'))) profiles.push('desktop');
+    const multi = applyRolePresets({
+      home: DSH_HOME,
+      profiles,
+      rolesDir,
+      template: path.join(coreDir, 'standard-preset-021.yml'),
+      defaultRole: ROLE,
+      workspace,
+      core: coreDir,
+    });
+    if (multi.ok) console.log(`[mmcas] 多角色 preset 已写入：${profiles.join(', ')}（默认 ${ROLE}）`);
+    else console.warn('[mmcas] 多角色 preset 生成失败:', (multi.errors || multi.profiles.filter((p) => !p.ok).map((p) => p.error)).join('; '));
+  }
 }
 
 // 5. 注册 dsh workspace（依托 dsh 原生 workspace 模块，指向共享工作区仓）
@@ -220,7 +246,7 @@ console.log('[mmcas] 配置生成完毕:', cfgDir);
 
 // 6. 角色 skills 拷贝到 <DSH_HOME>/skills/（dsh-skill-filesystem rank 400 扫描根）
 //    源: pkg/core/skills/<skill-name>/ 目录（pack 打包时已含 SKILL.md + references）
-const skillsSrc = path.join(BASE, 'pkg', 'core', 'skills');
+const skillsSrc = skillsRoot;
 if (existsSync(skillsSrc)) {
   const skillsDst = path.join(DSH_HOME, 'skills');
   mkdirSync(skillsDst, { recursive: true });
@@ -236,7 +262,7 @@ if (existsSync(skillsSrc)) {
 
 // 7. Master 端:共享 skills 写入工作区仓 .dsh/skills/（git 同步三端,rank 100 项目根）
 //    源: pkg/core/common-skills/（仅 modeler 包携带）
-if (ROLE === 'modeler' && existsSync(path.join(BASE, 'pkg', 'core', 'common-skills'))) {
+if ((ROLE === 'modeler' || existsSync(path.join(BASE, 'pkg', 'core', 'roles'))) && existsSync(path.join(BASE, 'pkg', 'core', 'common-skills'))) {
   const wsRoot = path.join(BASE, 'workspace');
   if (existsSync(path.join(wsRoot, '.git'))) {
     const sharedDst = path.join(wsRoot, '.dsh', 'skills');

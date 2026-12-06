@@ -1,13 +1,13 @@
 /**
  * @mmcas/dsh-panel —— host 侧 v2
- * 回环 HTTP 数据/操作端点（127.0.0.1，仅本机；端口可配 config.port，默认 3210；
- * 桌面端（dsh-app:// 无端口）客户端固定取 19398，须与本配置一致）:
+ * 管理 API 挂载在 DSH Web Server 的同源 /mmcas 前缀下（web 与 dsh-app:// 桌面端一致）；
+ * 无独立 UI 端口、无 location.port 推导、无 19398 特例。仅测试/无 webServer 时回退 config.port。
  *   GET  /api/state   面板状态（任务卡/设备/记忆/git/同步水位）
  *   GET  /api/tasks   任务卡列表
  *   POST /api/tasks   新建任务 {title, owner, desc}
  *   PUT  /api/tasks   更新 {id, status?, title?, desc?}（三状态机校验）
  *   DELETE /api/tasks 删除 {id}
- *   POST /api/exec    Slave 远程执行 {role, cmd}（ssh，仅 Master）
+ *   POST /api/exec    远程执行 {role, cmd}（ssh；legacy 下仅 modeler，equal 下全员）
  *   GET  /api/refresh 看板刷新：按需 git 同步后返回 {cards, git, sync}（?force=1 强制同步）
  *   POST /api/sync    立即 git 同步，返回 {ok, sync, cards, git}
  *
@@ -27,13 +27,13 @@
  *   config.localDir 可配（测试/演示隔离）。
  */
 import { createServer } from 'node:http';
-import { readdirSync, readFileSync, writeFileSync, appendFileSync, unlinkSync, existsSync, statSync, mkdirSync, rmSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync, appendFileSync, unlinkSync, existsSync, statSync, mkdirSync, rmSync, renameSync, watch } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { handleMemorySearch } from './memory-api.mjs';
 import { loadA2ACore } from './a2a-core.mjs';
 import { createExpertStore } from './expert-state.mjs';
@@ -46,11 +46,13 @@ export const inject = ['clientModules', 'sessions', 'agents', 'sessionController
 
 const VALID_STATUS = ['todo', 'doing', 'done'];
 const VALID_ROLES = ['modeler', 'coder', 'writer'];
+const A2A_ROLES = ['modeler', 'coder', 'writer', 'guide', 'reviewer'];
 const TRANSITIONS = { todo: ['doing'], doing: ['done', 'todo'], done: ['todo'] };
 
 export function apply(ctx, config = {}) {
+  const instanceId = randomUUID();
   const ws = (config.workspaceDir || process.env.MMCAS_WORKSPACE || '').replace(/\\/g, '/');
-  const role = config.role || 'modeler'; // modeler=Master 全功能；coder/writer=Slave 仅看板+记忆
+  const role = config.role || 'modeler'; // legacy: modeler 全功能；equal: 能力位见 team.json
   const local = String(config.localDir || path.join(os.homedir(), 'AppData', 'Local', 'mmcas')).replace(/\\/g, '/');
   const a2aCfg = config.a2a === false ? { enabled: false } : (config.a2a && typeof config.a2a === 'object' ? config.a2a : {});
   const a2aState = {
@@ -62,12 +64,1075 @@ export function apply(ctx, config = {}) {
   let a2aModules = null;
   let a2aServer = null;
   let a2aTimer = null;
+  let a2aSuppressPublish = false;
+  const a2aRevokedFile = path.join(local, 'a2a-revoked.json');
+  try { if (existsSync(a2aRevokedFile)) a2aSuppressPublish = true; } catch {}
   const terminal = {
     proc: null, pty: null, ptyModule: null, ptyTried: false, kind: 'pipe',
     seq: 0, chunks: [], running: false, startedAt: null, shell: '', cwd: ws, lastError: null,
   };
   const expertStore = createExpertStore(path.join(local, 'experts-state.json'));
   expertStore.recoverInterrupted();
+  function mirrorExpertJob(job, extra = {}) {
+    try {
+      const current = expertStore.get(job.id) || job;
+      mkdirSync(path.join(ws, 'experts'), { recursive: true });
+      appendFileSync(path.join(ws, 'experts', 'jobs.jsonl'), JSON.stringify({ ...current, host: role, at: new Date().toISOString(), ...extra }) + '\n');
+    } catch {}
+  }
+
+  const TEAM_FILE = path.join(ws, 'team.json');
+  let teamCore = null;
+  let membersCore = null;
+  let invitesCore = null;
+  let roleSwitchCore = null;
+  let teamView = fallbackTeamView();
+
+  function fallbackCaps(team, actor) {
+    const equal = team?.permissions?.mode === 'equal';
+    const captain = team?.captain === actor;
+    const modeler = actor === 'modeler';
+    return {
+      mode: equal ? 'equal' : 'legacy', role: actor, captain, deputy: team?.deputy === actor,
+      createCard: equal || modeler,
+      backCard: equal || actor === 'coder' || actor === 'writer',
+      changeAnyCard: captain || (!equal && modeler),
+      changeOwnCard: true,
+      deleteAnyCard: captain || (!equal && modeler),
+      sendAnyPeer: equal || modeler,
+      remoteControl: equal || modeler,
+      terminal: equal || modeler,
+      manageTokens: captain || (!equal && modeler),
+      requestGuide: equal || modeler,
+      manageExperts: captain || (!equal && modeler),
+    };
+  }
+
+  function fallbackTeamView() {
+    const team = {
+      version: 1, repo: '', tailscale: { enabled: false }, captain: 'modeler', deputy: '',
+      permissions: { mode: 'legacy' }, experts: { host: '', mode: 'observe' },
+      transport: { version: 1, profile: 'github-only', factSource: 'github', fastPath: 'none', relay: { enabled: false, url: '', host: '' }, backupExportRequired: false, overrides: {} },
+    };
+    return { team, caps: fallbackCaps(team, role), error: null, file: TEAM_FILE, exists: false, valid: true };
+  }
+
+  function fallbackParseCardId(id) {
+    const match = /^T-(?:([MCW]))?(\d{3,})$/i.exec(String(id || '').trim());
+    if (!match) return null;
+    const prefix = match[1] ? match[1].toUpperCase() : '';
+    return { prefix, num: Number(match[2]), legacy: !prefix };
+  }
+
+  function fallbackNextCardId(cards, team, actor) {
+    const parsed = (cards || []).map((card) => fallbackParseCardId(card && card.id)).filter(Boolean);
+    if (team?.permissions?.mode !== 'equal') {
+      const max = parsed.reduce((acc, item) => Math.max(acc, item.num), 0);
+      return `T-${String(max + 1).padStart(3, '0')}`;
+    }
+    const prefix = { modeler: 'M', coder: 'C', writer: 'W' }[actor];
+    if (!prefix) throw new Error(`非法创建者角色: ${actor}`);
+    const max = parsed.filter((item) => item.prefix === prefix).reduce((acc, item) => Math.max(acc, item.num), 0);
+    return `T-${prefix}${String(max + 1).padStart(3, '0')}`;
+  }
+
+  function fallbackReadTeam() {
+    try {
+      if (!existsSync(TEAM_FILE)) return { team: fallbackTeamView().team, exists: false, error: null };
+      const raw = JSON.parse(readFileSync(TEAM_FILE, 'utf8'));
+      const team = {
+        ...fallbackTeamView().team,
+        ...raw,
+        permissions: { mode: raw.permissions?.mode === 'equal' ? 'equal' : 'legacy' },
+        experts: { ...fallbackTeamView().team.experts, ...(raw.experts || {}) },
+      };
+      if (!['modeler', 'coder', 'writer'].includes(team.captain)) team.captain = 'modeler';
+      return { team, exists: true, error: null };
+    } catch (error) {
+      return { team: fallbackTeamView().team, exists: true, error: String(error.message || error) };
+    }
+  }
+
+  async function ensureTeamCore() {
+    if (teamCore) return teamCore;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'team', 'team.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'team', 'team.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'team', 'team.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'team', 'team.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      teamCore = await import(pathToFileURL(file).href);
+      return teamCore;
+    }
+    return null;
+  }
+
+  async function ensureMembersCore() {
+    if (membersCore) return membersCore;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'team', 'members.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'team', 'members.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'team', 'members.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'team', 'members.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      membersCore = await import(pathToFileURL(file).href);
+      return membersCore;
+    }
+    return null;
+  }
+
+  async function ensureInvitesCore() {
+    if (invitesCore) return invitesCore;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'team', 'invites.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'team', 'invites.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'team', 'invites.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'team', 'invites.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      invitesCore = await import(pathToFileURL(file).href);
+      return invitesCore;
+    }
+    return null;
+  }
+
+  async function ensureRoleSwitchCore() {
+    if (roleSwitchCore) return roleSwitchCore;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'switch-role.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'switch-role.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'switch-role.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'switch-role.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      roleSwitchCore = await import(pathToFileURL(file).href);
+      return roleSwitchCore;
+    }
+    return null;
+  }
+
+  async function refreshTeamView() {    const core = await ensureTeamCore();
+    if (core) {
+      const info = core.readTeam(ws);
+      teamView = { ...info, valid: !info.error, caps: info.error ? fallbackCaps(fallbackTeamView().team, role) : core.capabilities(info.team, role) };
+      return teamView;
+    }
+    const info = fallbackReadTeam();
+    teamView = { ...info, file: TEAM_FILE, valid: !info.error, caps: fallbackCaps(info.team, role) };
+    return teamView;
+  }
+  refreshTeamView().catch(() => {});
+
+  function nextId(cards, actor) {
+    if (teamCore && typeof teamCore.nextCardId === 'function') return teamCore.nextCardId(cards, teamView.team, actor);
+    return fallbackNextCardId(cards, teamView.team, actor);
+  }
+
+  function isCardId(value) {
+    if (teamCore && typeof teamCore.parseCardId === 'function') return !!teamCore.parseCardId(value);
+    return !!fallbackParseCardId(value);
+  }
+
+  let stageCore = null;
+  async function ensureStageCore() {
+    if (stageCore) return stageCore;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'taskcard', 'stage.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'taskcard', 'stage.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'taskcard', 'stage.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'taskcard', 'stage.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      stageCore = await import(pathToFileURL(file).href);
+      return stageCore;
+    }
+    return null;
+  }
+
+  let assignCore = null;
+  let assignments = null;
+  async function ensureAssignments() {
+    if (assignments) return assignments;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'assignments', 'assignments.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'assignments', 'assignments.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'assignments', 'assignments.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'assignments', 'assignments.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      assignCore = await import(pathToFileURL(file).href);
+      break;
+    }
+    if (!assignCore) return null;
+    assignments = assignCore.createAssignments(path.join(local, role, 'assignments.json'));
+    assignments.recoverInterrupted();
+    assignments.migrateFromPoller(poller);
+    return assignments;
+  }
+
+  function reconcileAssignments(cards) {
+    if (!assignments) return;
+    for (const item of assignments.list()) {
+      if (item.state === 'ended') continue;
+      const card = cards.find((entry) => entry.id === item.cardId);
+      if (!card) { assignments.ended(item.id, 'released', 'card deleted'); continue; }
+      if (card.status === 'done') assignments.ended(item.id, 'done');
+      else if (card.status === 'todo' && item.state === 'running') assignments.ended(item.id, 'rework');
+    }
+  }
+
+  function ensureAssignment(cardId, sessionId) {
+    if (!assignments) return null;
+    let item = assignments.activeForCard(cardId);
+    if (!item) item = assignments.create({ cardId, sessionId });
+    else if (sessionId && item.sessionId !== sessionId) assignments.setSession(item.id, sessionId);
+    return item;
+  }
+
+  let outboxCore = null;
+  let outbox = null;
+  let outboxInFlight = null;
+  let outboxTimer = null;
+
+  async function ensureOutbox() {
+    if (outbox) return outbox;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'outbox', 'outbox.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'outbox', 'outbox.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'outbox', 'outbox.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'outbox', 'outbox.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      outboxCore = await import(pathToFileURL(file).href);
+      break;
+    }
+    if (!outboxCore) return null;
+    outbox = outboxCore.createOutbox(path.join(local, role, 'outbox.json'));
+    for (const item of outbox.list({ kind: 'expert', state: 'running' })) {
+      outbox.fail(item.id, 'host restarted', { maxAttempts: 1 });
+    }
+    outbox.recover();
+    if (!outboxTimer) {
+      outboxTimer = setInterval(() => { drainOutbox().catch(() => {}); }, 10000);
+      if (outboxTimer.unref) outboxTimer.unref();
+    }
+    return outbox;
+  }
+
+  function outboxSummary() {
+    if (!outbox) return { available: false, failed: 0, waiting: 0, running: 0, pending: 0 };
+    const items = outbox.list();
+    return {
+      available: true,
+      failed: items.filter((item) => item.state === 'failed').length,
+      waiting: items.filter((item) => item.state === 'waiting').length,
+      running: items.filter((item) => item.state === 'running').length,
+      pending: items.filter((item) => item.state === 'pending').length,
+    };
+  }
+
+  async function handleInject(item) {
+    const payload = item.payload || {};
+    if (!payload.cardId) {
+      const ok = await injectToSession(payload.sessionId, payload.text, payload.mode || 'queue');
+      if (ok) outbox.succeed(item.id, { sessionId: payload.sessionId });
+      else outbox.fail(item.id, 'inject failed', {});
+      return;
+    }
+    const cards = loadCards();
+    const card = cards.find((entry) => entry.id === payload.cardId);
+    if (!card) { outbox.drop(item.id, 'card missing'); return; }
+    if (card.status === 'done') { outbox.drop(item.id, 'card done'); return; }
+    let claimedNow = false;
+    if (payload.claim && card.status === 'todo') {
+      const check = checkTransition(card, 'doing');
+      if (!check.ok) { outbox.wait(item.id, check.reason, Date.now() + 60000); return; }
+      setCardStatus(card, 'doing');
+      card.status = 'doing';
+      claimedNow = true;
+      poller.claims = poller.claims.concat([{ id: card.id, by: 'outbox', sessionId: payload.sessionId, at: new Date().toISOString() }]).slice(-50);
+    }
+    let assignment = payload.assignmentId ? assignments?.get(payload.assignmentId) : null;
+    if (!assignment || assignment.state === 'ended') assignment = ensureAssignment(card.id, payload.sessionId);
+    if (assignment) assignments.setOutbox(assignment.id, item.id);
+    const ok = await injectToSession(payload.sessionId, payload.text, payload.mode || 'queue');
+    if (ok) {
+      if (assignment) assignments.started(assignment.id);
+      poller.sessions[card.id] = payload.sessionId;
+      if (payload.notifyCard) notified.add(card.id);
+      outbox.succeed(item.id, { sessionId: payload.sessionId, claimed: claimedNow, cardId: card.id });
+      return;
+    }
+    if (claimedNow) {
+      try { setCardStatus(card, 'todo'); } catch {}
+      poller.claims = poller.claims.filter((entry) => entry.id !== card.id);
+    }
+    const after = outbox.fail(item.id, 'inject failed', {});
+    if (after?.state === 'failed' && assignment) assignments.ended(assignment.id, 'failed', 'inject failed');
+  }
+
+  async function handleNoticeDeliver(item) {
+    const payload = item.payload || {};
+    const ok = await injectToSession(payload.sessionId, payload.text, payload.mode || 'queue');
+    if (ok) {
+      if (payload.file) writeNoticeStatus(payload.file, 'delivered', { deliveredAt: new Date().toISOString() });
+      outbox.succeed(item.id, { noticeId: payload.noticeId, sessionId: payload.sessionId });
+      return;
+    }
+    outbox.fail(item.id, 'notice inject failed', {});
+  }
+
+  function a2aFallback(payload, reason) {
+    const expertTarget = ['guide', 'reviewer'].includes(payload.to);
+    const fallbackTo = expertTarget
+      ? (teamView.team?.experts?.host ? payload.to : (teamView.team?.captain || 'modeler'))
+      : payload.to;
+    const rec = createNotice({
+      to: fallbackTo,
+      kind: a2aNoticeKind(payload.kind),
+      urgency: payload.urgency,
+      scope: payload.scope,
+      body: '（A2A ' + (reason || '不可达') + (expertTarget ? `；目标专家 ${payload.to}` : '') + '，已回落文件通道）\n' + payload.body,
+    });
+    a2aState.fallback++;
+    return { ok: true, mode: 'notice', id: rec.id, error: reason || null };
+  }
+
+  async function sendA2ADirect(payload) {
+    try {
+      const result = await a2aModules.client.sendMessage(payload, a2aClientCtx());
+      if (result.ok) {
+        a2aState.sent++;
+        a2aState.lastSentAt = new Date().toISOString();
+        return { ok: true, mode: result.mode || 'a2a', id: result.id, peer: result.peer, results: result.results };
+      }
+      return a2aFallback(payload, result.error || 'A2A 发送失败');
+    } catch (error) {
+      return a2aFallback(payload, error.message);
+    }
+  }
+
+  async function handleA2ASend(item) {
+    const payload = item.payload || {};
+    if (!a2aState.running || !a2aModules) {
+      outbox.succeed(item.id, a2aFallback(payload, a2aState.error || '未运行'));
+      return;
+    }
+    try {
+      const result = await a2aModules.client.sendMessage(payload, a2aClientCtx());
+      if (result.ok) {
+        a2aState.sent++;
+        a2aState.lastSentAt = new Date().toISOString();
+        outbox.succeed(item.id, { ok: true, mode: result.mode || 'a2a', id: result.id, peer: result.peer, results: result.results });
+        return;
+      }
+      const error = result.error || 'A2A 发送失败';
+      if (/离线|未知 peer|缺少|token|fetch failed|ECONNREFUSED|ENOTFOUND|network/i.test(error)) {
+        outbox.succeed(item.id, a2aFallback(payload, error));
+        return;
+      }
+      const after = outbox.fail(item.id, error, {});
+      if (after?.state === 'failed') outbox.succeed(item.id, a2aFallback(payload, error));
+    } catch (error) {
+      const after = outbox.fail(item.id, error, {});
+      if (after?.state === 'failed') outbox.succeed(item.id, a2aFallback(payload, error.message));
+    }
+  }
+
+  async function handleExpertJob(item) {
+    const payload = item.payload || {};
+    if (expertStore.list(payload.mode).some((job) => job.status === 'running')) {
+      outbox.wait(item.id, 'expert busy', Date.now() + 60000);
+      return;
+    }
+    try {
+      const result = await runExpertJob({
+        mode: payload.mode,
+        dimension: payload.dimension,
+        cardId: payload.cardId || '',
+        note: payload.note || '',
+        trigger: payload.trigger || 'a2a',
+        confirm: false,
+        requester: payload.requester || 'auto',
+      });
+      if (result.ok) {
+        outbox.succeed(item.id, result);
+        return;
+      }
+      if (result.needsConfirm) {
+        try {
+          createNotice({
+            to: teamView.team.captain,
+            kind: 'info',
+            urgency: 'normal',
+            scope: payload.cardId || '',
+            body: `专家请求 ${payload.mode} 需预算确认：预估 ¥${result.estimate}，今日 ¥${result.spent}/¥${result.budget}`,
+          });
+        } catch {}
+      }
+      outbox.fail(item.id, result.error || (result.needsConfirm ? 'budget confirmation required' : 'expert failed'), { maxAttempts: 1 });
+    } catch (error) {
+      outbox.fail(item.id, error, { maxAttempts: 1 });
+    }
+  }
+
+  async function drainOutbox() {
+    if (outboxInFlight) return outboxInFlight;
+    outboxInFlight = (async () => {
+      await ensureOutbox().catch(() => null);
+      if (!outbox) return { skipped: 'outbox unavailable' };
+      outbox.recover();
+      const due = outbox.due(Date.now(), { limit: 4 });
+      const processed = [];
+      for (const item of due) {
+        const leaseMs = item.kind === 'expert' ? 70 * 60 * 1000 : 120000;
+        const claimed = outbox.claim(item.id, { owner: `${role}:${process.pid}`, leaseMs });
+        if (!claimed) continue;
+        try {
+          if (claimed.kind === 'inject') await handleInject(claimed);
+          else if (claimed.kind === 'notice-deliver') await handleNoticeDeliver(claimed);
+          else if (claimed.kind === 'a2a-send') await handleA2ASend(claimed);
+          else if (claimed.kind === 'expert') handleExpertJob(claimed).catch(() => {});
+          else outbox.fail(claimed.id, 'unsupported kind', {});
+        } catch (error) {
+          outbox.fail(claimed.id, error, {});
+        }
+        processed.push(outbox.get(claimed.id));
+      }
+      return { processed: processed.length, items: processed };
+    })().finally(() => { outboxInFlight = null; });
+    return outboxInFlight;
+  }
+
+  async function deliverInject(payload) {
+    const store = await ensureOutbox().catch(() => null);
+    if (!store) {
+      const ok = await injectToSession(payload.sessionId, payload.text, payload.mode || 'queue');
+      return { ok, entry: null, pending: false };
+    }
+    const key = payload.key || `inject|${payload.cardId || payload.sessionId}|${payload.sessionId}`;
+    const entry = store.enqueue({
+      kind: 'inject',
+      stream: payload.stream || (payload.cardId ? 'card:' + payload.cardId : 'inject'),
+      key,
+      payload,
+      now: Date.now(),
+    });
+    if (payload.notifyCard && payload.cardId) notified.add(payload.cardId);
+    await drainOutbox();
+    const after = store.get(entry.id);
+    return { ok: after?.state === 'done', entry: after, pending: ['pending', 'waiting', 'running'].includes(after?.state) };
+  }
+
+  async function deliverNotice(payload) {
+    const store = await ensureOutbox().catch(() => null);
+    if (!store) {
+      const ok = await injectToSession(payload.sessionId, payload.text, payload.mode || 'queue');
+      if (ok && payload.file) writeNoticeStatus(payload.file, 'delivered', { deliveredAt: new Date().toISOString() });
+      return { ok, entry: null, pending: false };
+    }
+    const key = `notice|${payload.noticeId}|${payload.sessionId}`;
+    const entry = store.enqueue({
+      kind: 'notice-deliver',
+      stream: 'notice:' + payload.noticeId,
+      key,
+      payload,
+      now: Date.now(),
+    });
+    await drainOutbox();
+    const after = store.get(entry.id);
+    return { ok: after?.state === 'done', entry: after, pending: ['pending', 'waiting', 'running'].includes(after?.state) };
+  }
+
+  let expertCore = null;
+  let expertWatch = null;
+  let expertHaCore = null;
+  let expertSupervisor = null;
+  let expertTimer = null;
+  let lastExpertHostState = null;
+
+  function readSupervisor() {
+    const file = path.join(local, role, 'experts-supervisor.json');
+    try {
+      if (!existsSync(file)) return { version: 1, lastScanAt: null, lastTriggers: [], notified: {}, history: [], spentCny: 0, spentDate: null };
+      const value = JSON.parse(readFileSync(file, 'utf8'));
+      return {
+        version: 1,
+        lastScanAt: value.lastScanAt || null,
+        lastTriggers: Array.isArray(value.lastTriggers) ? value.lastTriggers : [],
+        notified: value.notified && typeof value.notified === 'object' ? value.notified : {},
+        history: Array.isArray(value.history) ? value.history : [],
+        spentCny: Number(value.spentCny) || 0,
+        spentDate: value.spentDate || null,
+      };
+    } catch {
+      return { version: 1, lastScanAt: null, lastTriggers: [], notified: {}, history: [], spentCny: 0, spentDate: null };
+    }
+  }
+
+  function writeSupervisor() {
+    const file = path.join(local, role, 'experts-supervisor.json');
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      const data = {
+        version: 1,
+        lastScanAt: expertSupervisor.lastScanAt,
+        lastTriggers: expertSupervisor.lastTriggers.slice(-50),
+        notified: Object.fromEntries(Object.entries(expertSupervisor.notified).slice(-200)),
+        history: expertSupervisor.history.slice(-100),
+        spentCny: expertSupervisor.spentCny || 0,
+        spentDate: expertSupervisor.spentDate || null,
+      };
+      writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
+    } catch {}
+  }
+
+  async function ensureExperts() {
+    if (expertWatch) return expertWatch;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'experts', 'watch.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'experts', 'watch.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'experts', 'watch.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'experts', 'watch.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      expertCore = await import(pathToFileURL(file).href);
+      break;
+    }
+    if (!expertCore || typeof expertCore.createExpertWatch !== 'function') return null;
+    expertWatch = expertCore.createExpertWatch(path.join(local, role, 'experts-watch.json'));
+    expertSupervisor = readSupervisor();
+    await ensureExpertHaCore().catch(() => null);
+    if (!expertTimer) {
+      expertTimer = setInterval(() => { scanExperts().catch(() => {}); }, 30000);
+      if (expertTimer.unref) expertTimer.unref();
+    }
+    return expertWatch;
+  }
+
+  async function ensureExpertHaCore() {
+    if (expertHaCore) return expertHaCore;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'experts', 'ha.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'experts', 'ha.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'experts', 'ha.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'experts', 'ha.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      expertHaCore = await import(pathToFileURL(file).href);
+      break;
+    }
+    return expertHaCore;
+  }
+
+  function expertLeaseFile() {
+    return path.join(ws, 'experts', 'host-lease.json');
+  }
+
+  function readExpertLease() {
+    if (expertHaCore && typeof expertHaCore.readHostLease === 'function') return expertHaCore.readHostLease(expertLeaseFile());
+    try {
+      if (!existsSync(expertLeaseFile())) return null;
+      return JSON.parse(readFileSync(expertLeaseFile(), 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  function writeExpertLease(lease) {
+    if (!lease) return null;
+    try {
+      if (expertHaCore && typeof expertHaCore.writeHostLease === 'function') return expertHaCore.writeHostLease(expertLeaseFile(), lease);
+      mkdirSync(path.dirname(expertLeaseFile()), { recursive: true });
+      const tmp = expertLeaseFile() + '.tmp';
+      writeFileSync(tmp, JSON.stringify(lease, null, 2) + '\n');
+      renameSync(tmp, expertLeaseFile());
+      return lease;
+    } catch {
+      return null;
+    }
+  }
+
+  function appendExpertHaEvent(event) {
+    try {
+      mkdirSync(path.join(ws, 'experts'), { recursive: true });
+      appendFileSync(path.join(ws, 'experts', 'jobs.jsonl'), JSON.stringify({ type: 'expert-host', ...event, at: new Date().toISOString() }) + '\n');
+    } catch {}
+  }
+
+  function refreshExpertHostState({ persist = true } = {}) {
+    const experts = teamView.team?.experts || {};
+    const ha = experts.ha || {};
+    const currentLease = readExpertLease();
+    let state;
+    if (expertHaCore && typeof expertHaCore.evaluateExpertHa === 'function') {
+      state = expertHaCore.evaluateExpertHa({
+        role,
+        host: experts.host || '',
+        ha,
+        lease: currentLease,
+        now: Date.now(),
+        device: os.hostname(),
+      });
+    } else {
+      const isHost = (experts.host || '') === role;
+      state = { enabled: false, isHost, host: experts.host || '', lease: currentLease, candidates: experts.host ? [experts.host] : [] };
+    }
+    if (persist && state.nextLease) {
+      writeExpertLease(state.nextLease);
+      if (state.claim) {
+        appendExpertHaEvent({ action: 'claim', host: role, previousHost: state.claim.previousHost || '', epoch: state.claim.epoch });
+        log('info', `专家宿主租约：${state.claim.previousHost ? state.claim.previousHost + ' → ' : ''}${role} (epoch ${state.claim.epoch})`);
+      }
+    }
+    lastExpertHostState = state;
+    return state;
+  }
+
+  function expertHostState() {
+    return lastExpertHostState || refreshExpertHostState();
+  }
+
+  function isExpertHost() {
+    return refreshExpertHostState().isHost;
+  }
+
+  const REMOTE_REQUESTS = 'remote-requests.json';
+  const REMOTE_LEASES = 'remote-leases.json';
+
+  function readRemoteList(fileName) {
+    try {
+      const file = path.join(local, role, fileName);
+      if (!existsSync(file)) return [];
+      const value = JSON.parse(readFileSync(file, 'utf8'));
+      return Array.isArray(value) ? value : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function writeRemoteList(fileName, list) {
+    const file = path.join(local, role, fileName);
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify(list, null, 2) + '\n');
+    } catch {}
+  }
+
+  function activeRemoteLease(target) {
+    const now = Date.now();
+    return readRemoteList(REMOTE_LEASES).find((lease) => lease.direction === 'out'
+      && lease.target === target && Date.parse(lease.expiresAt) > now) || null;
+  }
+
+  function remoteSummary() {
+    const requests = readRemoteList(REMOTE_REQUESTS);
+    const leases = readRemoteList(REMOTE_LEASES);
+    const now = Date.now();
+    const safe = (item) => {
+      const { token, ...rest } = item || {};
+      return rest;
+    };
+    return {
+      pendingIn: requests.filter((item) => item.direction === 'in' && item.status === 'pending').map(safe),
+      pendingOut: requests.filter((item) => item.direction === 'out' && item.status === 'pending').map(safe),
+      recent: requests.slice(-10).map(safe),
+      leases: leases.filter((item) => item.direction === 'out' && Date.parse(item.expiresAt) > now).map(safe),
+    };
+  }
+
+  const ATTENTION_DELIVERED = 'attention-delivered.json';
+  let attentionTimer = null;
+
+  function readAttentionDelivered() {
+    try {
+      const file = path.join(local, role, ATTENTION_DELIVERED);
+      if (!existsSync(file)) return { version: 1, delivered: {} };
+      const value = JSON.parse(readFileSync(file, 'utf8'));
+      return { version: 1, delivered: value && typeof value.delivered === 'object' ? value.delivered : {} };
+    } catch {
+      return { version: 1, delivered: {} };
+    }
+  }
+
+  function writeAttentionDelivered(state) {
+    try {
+      const file = path.join(local, role, ATTENTION_DELIVERED);
+      mkdirSync(path.dirname(file), { recursive: true });
+      const entries = Object.entries(state.delivered).slice(-200);
+      writeFileSync(file, JSON.stringify({ version: 1, delivered: Object.fromEntries(entries) }, null, 2) + '\n');
+    } catch {}
+  }
+
+  function attentionSignature(cardId, line) {
+    return createHash('sha1').update(`${cardId}|${line}`).digest('hex');
+  }
+
+  async function scanAttention() {
+    await ensureAssignments().catch(() => null);
+    await ensureOutbox().catch(() => null);
+    await ensureStageCore().catch(() => null);
+    if (!stageCore || !outbox) return { skipped: 'attention dependencies unavailable' };
+    const cards = loadCards();
+    const store = readAttentionDelivered();
+    const results = [];
+    for (const card of cards) {
+      if (card.owner !== role) continue;
+      const reports = stageCore.parseReports(card.body || '');
+      const answer = [...reports].reverse().find((item) => item.state === 'answer');
+      if (!answer) continue;
+      const signature = attentionSignature(card.id, answer.line);
+      if (store.delivered[signature]) continue;
+      const active = assignments?.activeForCard(card.id) || null;
+      const latest = assignments?.latestForCard(card.id) || null;
+      const sessionId = active?.sessionId || latest?.sessionId || poller.sessions?.[card.id] || '';
+      if (!sessionId) {
+        results.push({ cardId: card.id, skipped: 'no session' });
+        continue;
+      }
+      const entry = outbox.enqueue({
+        kind: 'inject',
+        stream: 'card:' + card.id,
+        key: 'answer|' + signature,
+        payload: {
+          cardId: card.id,
+          sessionId,
+          text: `【MMCAS 回答 ${card.id}】${answer.text}`,
+          mode: 'queue',
+          claim: false,
+          notifyCard: false,
+          assignmentId: active?.id || '',
+        },
+        now: Date.now(),
+      });
+      store.delivered[signature] = new Date().toISOString();
+      results.push({ cardId: card.id, sessionId, queued: entry.id });
+    }
+    writeAttentionDelivered(store);
+    if (results.some((item) => item.queued)) drainOutbox().catch(() => {});
+    return { ok: true, delivered: results };
+  }
+
+  function startAttentionTimer() {
+    if (attentionTimer) return;
+    attentionTimer = setInterval(() => { scanAttention().catch(() => {}); }, 10000);
+    if (attentionTimer.unref) attentionTimer.unref();
+  }
+
+  async function scanExperts() {
+    await ensureExperts().catch(() => null);
+    if (!expertWatch) return { skipped: 'experts unavailable' };
+    await refreshTeamView().catch(() => {});
+    const team = teamView.team || {};
+    const experts = team.experts || {};
+    const hostState = refreshExpertHostState();
+    if (!hostState.isHost) return { skipped: 'not expert host', host: hostState.host || experts.host || '', ha: hostState };
+    const mode = experts.mode || 'off';
+    if (mode === 'off') return { skipped: 'experts off' };
+    const config = {
+      phase: team.phase || experts.phase || '',
+      reviewer: { ...(experts.reviewer || {}), triggers: experts.reviewer?.enabled ? experts.reviewer.triggers : [] },
+      guide: { ...(experts.guide || {}), triggers: experts.guide?.enabled ? experts.guide.triggers : [] },
+    };
+    const cards = loadCards();
+    const triggers = expertWatch.scan(cards, config, Date.now());
+    const at = new Date().toISOString();
+    const actions = [];
+    for (const trigger of triggers) {
+      const key = `${trigger.mode}|${trigger.rule}|${trigger.cardId}|${trigger.revision}`;
+      if (mode === 'observe') {
+        actions.push({ ...trigger, action: 'would' });
+        continue;
+      }
+      if (expertSupervisor.notified[key]) {
+        actions.push({ ...trigger, action: mode === 'auto' ? 'queued-before' : 'notified-before' });
+        continue;
+      }
+      if (mode === 'auto') {
+        const store = await ensureOutbox().catch(() => null);
+        if (!store) {
+          actions.push({ ...trigger, action: 'auto-unavailable' });
+          continue;
+        }
+        const card = cards.find((entry) => entry.id === trigger.cardId);
+        const dimension = trigger.mode === 'guide' ? 'direction' : (card?.owner === 'coder' ? 'code' : 'model');
+        const entry = store.enqueue({
+          kind: 'expert',
+          stream: 'expert:' + trigger.mode,
+          key: 'expert|auto|' + key,
+          payload: {
+            mode: trigger.mode,
+            dimension,
+            cardId: trigger.cardId,
+            note: trigger.reason,
+            requester: 'auto',
+            trigger: 'auto',
+          },
+          now: Date.now(),
+        });
+        expertSupervisor.notified[key] = at;
+        drainOutbox().catch(() => {});
+        actions.push({ ...trigger, action: 'auto-queued', dimension, outboxId: entry.id });
+        continue;
+      }
+      const label = trigger.mode === 'reviewer' ? '复审' : '指导';
+      const rec = createNotice({
+        to: team.captain,
+        kind: 'info',
+        urgency: 'normal',
+        scope: trigger.cardId || '',
+        body: `专家建议：${label} ${trigger.cardId || ''}（${trigger.reason}）（notify 模式：批准后再运行）`,
+      });
+      expertSupervisor.notified[key] = at;
+      actions.push({ ...trigger, action: 'notified', noticeId: rec.id });
+    }
+    expertSupervisor.lastScanAt = at;
+    expertSupervisor.lastTriggers = actions;
+    expertSupervisor.history = expertSupervisor.history.concat(actions.map((item) => ({ ...item, at }))).slice(-100);
+    writeSupervisor();
+    return { ok: true, host: role, mode, triggers: actions };
+  }
+
+  function expertSummary() {
+    const experts = teamView.team?.experts || {};
+    const ha = experts.ha || {};
+    const lease = readExpertLease();
+    const leaseValid = lease && Date.parse(lease.leaseUntil || '') > Date.now();
+    const effectiveHost = ha.enabled === true ? (leaseValid ? String(lease.host || '') : '') : String(experts.host || '');
+    return {
+      host: effectiveHost,
+      staticHost: experts.host || '',
+      mode: experts.mode || 'off',
+      isHost: ha.enabled === true ? (leaseValid && lease.host === role) : experts.host === role,
+      ha: {
+        enabled: ha.enabled === true,
+        candidates: Array.isArray(ha.candidates) ? ha.candidates : [],
+        leaseSec: Number(ha.leaseSec) || 180,
+        heartbeatSec: Number(ha.heartbeatSec) || 60,
+        lease: lease || null,
+        leaseValid: !!leaseValid,
+      },
+      lastScanAt: expertSupervisor?.lastScanAt || null,
+      pending: expertSupervisor?.lastTriggers?.length || 0,
+      recent: expertSupervisor?.lastTriggers?.slice(-5) || [],
+      spentCny: expertSupervisor?.spentCny || 0,
+      jobs: {
+        guide: expertStore.list('guide', 5),
+        reviewer: expertStore.list('reviewer', 5),
+      },
+    };
+  }
+
+  let expertRunCore = null;
+  let expertSandboxCore = null;
+
+  async function ensureExpertRuntime() {
+    if (expertRunCore && expertSandboxCore) return { runner: expertRunCore, sandbox: expertSandboxCore };
+    const roots = [
+      config.coreDir && path.join(config.coreDir, 'experts'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'experts'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'experts'),
+      path.join(process.cwd(), 'packages', 'core', 'experts'),
+    ].filter(Boolean);
+    for (const root of roots) {
+      const runnerFile = path.join(root, 'runner.mjs');
+      const sandboxFile = path.join(root, 'sandbox.mjs');
+      if (!existsSync(runnerFile) || !existsSync(sandboxFile)) continue;
+      expertRunCore = await import(pathToFileURL(runnerFile).href);
+      expertSandboxCore = await import(pathToFileURL(sandboxFile).href);
+      break;
+    }
+    return expertRunCore && expertSandboxCore ? { runner: expertRunCore, sandbox: expertSandboxCore } : null;
+  }
+
+  function ensureSpentDay() {
+    const today = new Date().toISOString().slice(0, 10);
+    if (expertSupervisor.spentDate !== today) {
+      expertSupervisor.spentDate = today;
+      expertSupervisor.spentCny = 0;
+    }
+  }
+
+  function todaySpent() {
+    ensureSpentDay();
+    return Number(expertSupervisor.spentCny) || 0;
+  }
+
+  function addSpent(amount) {
+    ensureSpentDay();
+    expertSupervisor.spentCny = Number((todaySpent() + Math.max(0, Number(amount) || 0)).toFixed(4));
+  }
+
+  async function runExpertJob({ mode, dimension, cardId = '', note = '', trigger = '', confirm = false, allowOverBudget = false, readOnly = false, requester = role } = {}) {
+    await ensureExperts().catch(() => null);
+    await ensureExpertRuntime().catch(() => null);
+    await refreshTeamView().catch(() => {});
+    if (!expertSupervisor) return { ok: false, error: '专家 supervisor 未初始化' };
+    const team = teamView.team || {};
+    const experts = team.experts || {};
+    const hostState = refreshExpertHostState();
+    if (!hostState.isHost) return { ok: false, error: `本机不是专家宿主（host=${hostState.host || experts.host || '-'}）` };
+    if (!['guide', 'reviewer'].includes(mode)) return { ok: false, error: `非法 mode: ${mode}` };
+    const dims = mode === 'reviewer' ? ['model', 'code'] : ['direction', 'model', 'code'];
+    if (!dims.includes(dimension)) return { ok: false, error: `非法 dimension: ${dimension}（${dims.join('|')}）` };
+    if (!expertRunCore || !expertSandboxCore) return { ok: false, error: '专家 runner/sandbox 未找到' };
+    const dshBin = experts.dshBin || config.expertDshBin || process.env.MMCAS_DSH_BIN || '';
+    if (!dshBin) return { ok: false, error: '未配置专家 dshBin（team.experts.dshBin 或 config.expertDshBin）' };
+    const include = dimension === 'code'
+      ? ['tasks', 'memory', 'workspace/code']
+      : dimension === 'direction'
+        ? ['tasks', 'memory', 'workspace/modeling', 'workspace/paper']
+        : ['tasks', 'memory', 'workspace/modeling'];
+    const sandboxId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5);
+    const sandbox = expertSandboxCore.prepareSandbox(ws, path.join(local, role, 'experts', 'sandbox'), sandboxId, { include });
+    const estimate = Math.round(sandbox.chars * 0.00007 * 100) / 100;
+    const cfg = experts[mode] || {};
+    const permissionMode = readOnly || cfg.permissionMode === 'read-only' ? 'read-only' : 'workspace-write';
+    const budget = Number(cfg.dailyBudgetCny || 0);
+    const spent = todaySpent();
+    if (budget > 0 && spent + estimate > budget && !confirm) {
+      return { ok: false, needsConfirm: true, needsCaptainApproval: !allowOverBudget, estimate, spent, budget, chars: sandbox.chars, files: sandbox.files };
+    }
+    if (budget > 0 && spent + estimate > budget && confirm && !allowOverBudget) {
+      return { ok: false, needsCaptainApproval: true, estimate, spent, budget, chars: sandbox.chars, files: sandbox.files };
+    }
+    const model = cfg.model || '';
+    const job = expertStore.start({ mode, dimension, requester: requester || role, model, cardId, trigger, permissionMode });
+    const task = [
+      `You are MMCAS ${mode === 'reviewer' ? 'Reviewer' : 'Guide'}.`,
+      `Mode: ${mode}; dimension: ${dimension}; permission: ${permissionMode}; card: ${cardId || '-'}.`,
+      note ? `Requester note: ${note}` : '',
+      'You are in a sandbox copy of the team workspace. Do not modify source files.',
+      'Read tasks/, memory/ and the selected workspace materials; be concrete and cite evidence.',
+      mode === 'reviewer'
+        ? 'Audit the mathematical model or code only. Rank findings A/B/C and include evidence. Do not review writing or layout.'
+        : 'Judge direction, critical path, and 2-3 attack routes with trade-offs. Do not write code or paper.',
+      expertPromptOverride(mode, dimension) ? `Team prompt override:\n${expertPromptOverride(mode, dimension)}` : '',
+      permissionMode === 'read-only'
+        ? 'Return your final report as the final answer text; do not write files.'
+        : 'Write your final report to report.md in the current directory, then stop.',
+    ].filter(Boolean).join('\n');
+    const expertHome = experts.home || config.expertHome || path.join(local, role, 'experts', 'dsh-home');
+    const timeoutMs = Math.min(Math.max(Number(cfg.timeoutMs) || 15 * 60 * 1000, 5000), 60 * 60 * 1000);
+    let result;
+    try {
+      result = await expertRunCore.runExpert({
+        dshBin,
+        profile: mode,
+        task,
+        cwd: sandbox.dir,
+        expertHome,
+        permissionMode,
+        env: config.expertEnv && typeof config.expertEnv === 'object' ? config.expertEnv : {},
+        timeoutMs,
+      });
+    } catch (error) {
+      expertStore.finish(job.id, { ok: false, error: String(error.message || error), sandbox: sandbox.dir });
+      mirrorExpertJob(job, { ok: false });
+      return { ok: false, error: String(error.message || error), job, sandbox: sandbox.dir };
+    }
+    const elapsedS = Math.max(1, Math.round((Number(result.durationMs) || 0) / 1000));
+    const text = permissionMode === 'read-only' ? result.finalText : (expertSandboxCore.readReport(sandbox.dir) || result.finalText);
+    if (result.ok && text) {
+      const reportPath = expertSandboxCore.writeExpertReport(ws, mode, dimension, job.id, text, {
+        cardId,
+        model,
+        sessionId: result.sessionId,
+      });
+      try {
+        const today = new Date().toISOString().slice(0, 10);
+        const stamp = new Date().toISOString().slice(11, 16);
+        const memoryDir = path.join(ws, 'memory', role);
+        mkdirSync(memoryDir, { recursive: true });
+        const summary = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+        appendFileSync(path.join(memoryDir, `${today}.md`), `\n## ${stamp} expert ${mode}\n- card: ${cardId || '-'}\n- dimension: ${dimension}\n- report: ${path.relative(ws, reportPath).replace(/\\/g, '/')}\n- summary: ${summary}\n`);
+      } catch {}
+      expertStore.finish(job.id, {
+        ok: true,
+        reportPath,
+        elapsedS,
+        estFee: estimate,
+        usage: result.usage,
+        sessionId: result.sessionId,
+        permissionMode,
+        sandbox: sandbox.dir,
+      });
+      mirrorExpertJob(job, { ok: true, reportPath });
+      addSpent(estimate);
+      try {
+        const card = cardId ? loadCards().find((item) => item.id === cardId) : null;
+        const targets = [...new Set([
+          team.captain,
+          card?.owner,
+          ['modeler', 'coder', 'writer'].includes(requester) ? requester : '',
+        ].filter((item) => ['modeler', 'coder', 'writer'].includes(item)))];
+        for (const target of targets) {
+          createNotice({
+            to: target,
+            kind: 'info',
+            urgency: 'normal',
+            scope: cardId || '',
+            body: `${mode === 'reviewer' ? 'Reviewer' : 'Guide'} 报告已生成：${reportPath}（≈¥${estimate.toFixed(2)}，${elapsedS}s）`,
+          });
+        }
+      } catch {}
+      expertSupervisor.history = expertSupervisor.history.concat([{
+        mode, dimension, cardId, action: 'ran', reportPath, estimate, at: new Date().toISOString(),
+      }]).slice(-100);
+      writeSupervisor();
+      return { ok: true, job: expertStore.get(job.id), reportPath, estimate, usage: result.usage, elapsedS, sandbox: sandbox.dir };
+    }
+    const error = result.timedOut ? 'timeout' : (result.error || 'expert failed');
+    expertStore.finish(job.id, { ok: false, error, elapsedS, estFee: estimate, usage: result.usage, sessionId: result.sessionId, permissionMode, sandbox: sandbox.dir });
+    mirrorExpertJob(job, { ok: false, error });
+    expertSupervisor.history = expertSupervisor.history.concat([{
+      mode, dimension, cardId, action: 'failed', error, at: new Date().toISOString(),
+    }]).slice(-100);
+    writeSupervisor();
+    return { ok: false, error, job: expertStore.get(job.id), sandbox: sandbox.dir };
+  }
+
+  async function cardsWithStage(cards = loadCards()) {
+    await ensureAssignments().catch(() => null);
+    const core = await ensureStageCore();
+    if (!core) return cards;
+    reconcileAssignments(cards);
+    return cards.map((card) => {
+      const active = assignments?.activeForCard(card.id) || null;
+      const latest = assignments?.latestForCard(card.id) || null;
+      const deliveryFailed = !active && latest?.outcome === 'failed';
+      const assignment = active
+        ? { id: active.id, state: active.state, outcome: active.outcome, sessionId: active.sessionId, startedAt: active.startedAt, endedAt: active.endedAt }
+        : (latest ? { id: latest.id, state: latest.state, outcome: latest.outcome, sessionId: latest.sessionId, startedAt: latest.startedAt, endedAt: latest.endedAt } : null);
+      const derived = core.deriveStage(card, {
+        depsPending: depsPending(card, cards),
+        now: Date.now(),
+        stallMin: Number(teamView.team?.stage?.stallMin) || 30,
+        assignment,
+        deliveryFailed,
+      });
+      return {
+        ...card,
+        stage: derived.stage,
+        stageLabel: derived.label,
+        attention: derived.attention,
+        stageAgeMin: derived.ageMin,
+        needsPerson: derived.needsPerson,
+        assignment,
+      };
+    });
+  }
 
   // ---------- git 同步（看板刷新的数据来源：coder/writer 端的卡变更经远端仓进来） ----------
   const syncCfg = {
@@ -81,10 +1146,15 @@ export function apply(ctx, config = {}) {
   };
   const syncState = {
     ok: null, note: '尚未同步', lastRunAt: null, lastRunMs: 0,
-    ahead: 0, behind: 0, conflict: false, reason: '', durationMs: 0,
+    ahead: 0, behind: 0, conflict: false, reason: '', durationMs: 0, conflictSince: null,
+    phases: { lsRemoteMs: 0, commitMs: 0, fetchMs: 0, mergeMs: 0, pushMs: 0 },
+    hint: { sent: 0, received: 0, lastAt: null, lastHead: null },
+    remoteHead: '',
   };
   let syncInFlight = null;
   let syncTimer = null;
+  let fsWatcher = null;
+  let fsWatchTimer = null;
 
   function log(level, msg) {
     try { if (ctx && ctx.logger && typeof ctx.logger[level] === 'function') ctx.logger[level](`[mmcas-panel] ${msg}`); } catch {}
@@ -149,15 +1219,51 @@ export function apply(ctx, config = {}) {
   }
 
   // 单飞：定时器与 HTTP 刷新共用同一次同步，避免并发 git 进程互抢 .git/index.lock
+  let relayCore = null;
+  async function ensureRelayCore() {
+    if (relayCore) return relayCore;
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'team', 'relay.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'team', 'relay.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'team', 'relay.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'team', 'relay.mjs'),
+    ].filter(Boolean);
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      relayCore = await import(pathToFileURL(file).href);
+      return relayCore;
+    }
+    return null;
+  }
+  async function relaySyncInfo() {
+    const core = await ensureRelayCore().catch(() => null);
+    if (!core) return { enabled: false };
+    return core.relayConfig(teamView.team || {});
+  }
+  async function ensureRelayRemote(info) {
+    if (!info.enabled) return;
+    const list = await runGitAsync(['remote']);
+    const has = list.code === 0 && list.out.split(/\r?\n/).map((line) => line.trim()).includes(info.remote);
+    const r = has
+      ? await runGitAsync(['remote', 'set-url', info.remote, info.url])
+      : await runGitAsync(['remote', 'add', info.remote, info.url]);
+    if (r.code !== 0) log('warn', `relay remote 配置失败: ${shortErr(r.err)}`);
+  }
+
   function gitSync(reason) {
     if (syncInFlight) return syncInFlight;
     syncInFlight = (async () => {
       const t0 = Date.now();
+      const phases = { lsRemoteMs: 0, commitMs: 0, fetchMs: 0, mergeMs: 0, pushMs: 0 };
       const finish = (patch) => {
-        Object.assign(syncState, { ahead: 0, behind: 0 }, patch, {
+        const next = {
+          ahead: 0, behind: 0, backupRequired: false, backupAt: null, ...patch, phases: { ...phases },
           lastRunAt: new Date().toISOString(), lastRunMs: Date.now(),
           durationMs: Date.now() - t0, reason,
-        });
+        };
+        if (next.conflict) next.conflictSince = syncState.conflictSince || new Date().toISOString();
+        else if (next.ok) next.conflictSince = null;
+        Object.assign(syncState, next);
         return { ...syncState };
       };
       try {
@@ -168,32 +1274,80 @@ export function apply(ctx, config = {}) {
         }
         // 1.（可选）代 sync-daemon 提交本地变更；默认关闭
         if (syncCfg.autoCommit) {
+          const commitStart = Date.now();
           const st = await runGitAsync(['status', '--porcelain']);
           if (st.code === 0 && st.out.trim()) {
             await runGitAsync(['add', '-A']);
             await runGitAsync(['commit', '-m', `mmcas-panel: auto commit (${new Date().toISOString().slice(0, 19).replace('T', ' ')})`]);
           }
+          phases.commitMs = Date.now() - commitStart;
         }
-        // 2. 取远端：coder/writer 已 push 的卡变更由此进来
-        const f = await runGitAsync(['fetch', syncCfg.remote, syncCfg.branch]);
+        // 2. 选择同步源：relay 优先，hybrid 失败回落 GitHub
+        await refreshTeamView().catch(() => {});
+        const relayInfo = await relaySyncInfo();
+        if (relayInfo.backupRequired) {
+          const maxAgeHours = Math.max(1, Number(teamView.team?.transport?.backupMaxAgeHours) || 24);
+          let backup = null;
+          try { backup = JSON.parse(readFileSync(path.join(local, role, 'relay-backup.json'), 'utf8')); } catch {}
+          const at = backup && backup.at ? Date.parse(backup.at) : NaN;
+          const fresh = Number.isFinite(at) && Date.now() - at <= maxAgeHours * 3600 * 1000;
+          if (!fresh) {
+            return finish({
+              ok: false,
+              backupRequired: true,
+              backupAt: backup?.at || null,
+              note: `relay-only 需先导出备份（最近 ${maxAgeHours}h 内）；当前${backup?.at ? '备份已过期：' + backup.at : '尚无备份'}`,
+            });
+          }
+        }
+        await ensureRelayRemote(relayInfo);
+        let remote = syncCfg.remote;
+        let relayFallback = false;
+        if (relayInfo.enabled) {
+          const probe = await runGitAsync(['ls-remote', relayInfo.remote, `refs/heads/${syncCfg.branch}`]);
+          if (probe.code === 0) remote = relayInfo.remote;
+          else if (relayInfo.hybrid) relayFallback = true;
+          else return finish({ ok: false, relay: true, note: `relay 不可达: ${shortErr(probe.err)}` });
+        }
+        const ref = `${remote}/${syncCfg.branch}`;
+        let remoteHead = '';
+        let skipFetch = false;
+        let emptyRemote = false;
+        const lsStart = Date.now();
+        const ls = await runGitAsync(['ls-remote', remote, `refs/heads/${syncCfg.branch}`]);
+        phases.lsRemoteMs = Date.now() - lsStart;
+        if (ls.code === 0) {
+          remoteHead = (ls.out || '').trim().split(/\s+/)[0] || '';
+          if (!remoteHead) emptyRemote = true;
+          const tracking = await runGitAsync(['rev-parse', ref]);
+          if (remoteHead && tracking.code === 0 && tracking.out.trim() === remoteHead) skipFetch = true;
+        }
+        let f = { code: 0, out: '', err: '' };
+        if (!skipFetch && !emptyRemote) {
+          const fetchStart = Date.now();
+          f = await runGitAsync(['fetch', remote, syncCfg.branch]);
+          phases.fetchMs = Date.now() - fetchStart;
+        }
         if (f.code !== 0) {
           return finish({
             ok: false,
             note: f.timedOut ? 'fetch 超时（网络不通或凭据未就绪）' : `fetch 失败: ${shortErr(f.err)}`,
+            remote,
           });
         }
-        const ref = `${syncCfg.remote}/${syncCfg.branch}`;
-        let ab = (await aheadBehindAsync(ref)) || { ahead: 0, behind: 0 };
+        let ab = emptyRemote ? { ahead: 1, behind: 0 } : ((await aheadBehindAsync(ref)) || { ahead: 0, behind: 0 });
         let merged = 0;
         // 3. 落后 → 合并（纯快进时不产生合并提交）
-        if (ab.behind > 0) {
+        if (!emptyRemote && ab.behind > 0) {
           merged = ab.behind;
-          const m = await runGitAsync(['merge', '--no-edit', 'FETCH_HEAD']);
+          const mergeStart = Date.now();
+          const m = await runGitAsync(['merge', '--no-edit', skipFetch ? ref : 'FETCH_HEAD']);
+          phases.mergeMs = Date.now() - mergeStart;
           if (m.code !== 0) {
             const c = await runGitAsync(['ls-files', '-u']);
             const conflict = c.code === 0 && c.out.trim().length > 0;
             return finish({
-              ok: false, conflict, ahead: ab.ahead, behind: ab.behind,
+              ok: false, conflict, ahead: ab.ahead, behind: ab.behind, remote,
               note: conflict
                 ? `合并冲突（落后 ${ab.behind} 个提交），已停止自动同步，请人工处理`
                 : `合并失败: ${shortErr(m.err || m.out)}`,
@@ -201,17 +1355,35 @@ export function apply(ctx, config = {}) {
           }
           ab = (await aheadBehindAsync(ref)) || { ahead: 0, behind: 0 };
         }
-        // 4. 领先 → 推送（sync-daemon 停摆时本端提交也要出得去；不代它 commit）
+        // 4. 领先 → 推送；relay 失败时回落 GitHub，成功时异步镜像 GitHub
         let pushed = false;
+        let pushedRemote = remote;
+        let mirrorNote = '';
         if (ab.ahead > 0) {
-          const p = await runGitAsync(['push', syncCfg.remote, syncCfg.branch]);
+          const pushStart = Date.now();
+          let p = await runGitAsync(['push', remote, syncCfg.branch]);
+          if (p.code !== 0 && relayInfo.hybrid && remote !== syncCfg.remote) {
+            p = await runGitAsync(['push', syncCfg.remote, syncCfg.branch]);
+            if (p.code === 0) { pushedRemote = syncCfg.remote; relayFallback = true; }
+          }
+          phases.pushMs = Date.now() - pushStart;
           if (p.code !== 0) {
-            return finish({ ok: false, ahead: ab.ahead, note: `拉取成功，推送失败: ${shortErr(p.err)}` });
+            return finish({ ok: false, ahead: ab.ahead, note: `拉取成功，推送失败: ${shortErr(p.err)}`, remote: pushedRemote });
           }
           pushed = true;
         }
-        const note = merged > 0 ? `已同步：并入远端 ${merged} 个提交` : pushed ? '已同步：本端提交已推送' : '已是最新';
-        return finish({ ok: true, conflict: false, note });
+        if (relayInfo.hybrid && pushedRemote === relayInfo.remote) {
+          const mirror = await runGitAsync(['push', syncCfg.remote, syncCfg.branch]);
+          mirrorNote = mirror.code === 0 ? '镜像已更新' : `镜像失败: ${shortErr(mirror.err)}`;
+        }
+        if (pushed && reason !== 'hint') {
+          const head = (await runGitAsync(['rev-parse', 'HEAD'])).out.trim();
+          sendSyncHint(head);
+        }
+        let note = merged > 0 ? `已同步：并入远端 ${merged} 个提交` : pushed ? '已同步：本端提交已推送' : '已是最新';
+        if (relayFallback) note += '（relay 回落 GitHub）';
+        if (mirrorNote) note += ' · ' + mirrorNote;
+        return finish({ ok: true, conflict: false, note, remoteHead, remote: pushedRemote, relay: relayInfo.enabled, relayFallback, mirror: mirrorNote });
       } catch (e) {
         return finish({ ok: false, note: `同步异常: ${String((e && e.message) || e).slice(0, 160)}` });
       }
@@ -230,7 +1402,61 @@ export function apply(ctx, config = {}) {
     const kick = setTimeout(() => { gitSync('startup').catch(() => {}); }, 3000);
     if (typeof kick.unref === 'function') kick.unref();
   }
+  function sendSyncHint(head) {
+    const overrides = teamView.team?.transport?.overrides || {};
+    if (overrides.syncHint === false || teamView.team?.sync?.hint === false) return;
+    if (!head || !a2aState.running || !a2aModules) return;
+    const peers = Object.entries(a2aState.peers || {}).filter(([peerRole, peer]) => peerRole !== role && peer && peer.online !== false);
+    if (!peers.length) return;
+    const body = JSON.stringify({ type: 'sync-hint', head, at: new Date().toISOString() });
+    for (const [peerRole] of peers) {
+      try {
+        a2aModules.client.sendMessage(
+          { to: peerRole, kind: 'info', urgency: 'normal', scope: 'sync', body },
+          { ...a2aClientCtx(), retries: 0, timeoutMs: Math.min(Number(a2aCfg.timeoutMs || 3000), 1500) },
+        ).catch(() => {});
+      } catch {}
+    }
+    syncState.hint.sent++;
+    syncState.hint.lastAt = new Date().toISOString();
+    syncState.hint.lastHead = head;
+  }
+
+  let daemonHintTimer = null;
+  let lastDaemonHintAt = '';
+  function pollDaemonHint() {
+    try {
+      if (teamView.team?.sync?.hint === false) return;
+      const mmcasHome = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
+      const file = path.join(mmcasHome, 'logs', 'sync-hint.json');
+      const value = JSON.parse(readFileSync(file, 'utf8'));
+      if (!value || !value.head || !value.at || value.at === lastDaemonHintAt) return;
+      lastDaemonHintAt = value.at;
+      sendSyncHint(value.head);
+    } catch {}
+  }
+  function startDaemonHintPoll() {
+    if (daemonHintTimer) return;
+    daemonHintTimer = setInterval(pollDaemonHint, 5000);
+    if (daemonHintTimer.unref) daemonHintTimer.unref();
+  }
+
+  function startSyncWatch() {
+    if (!syncCfg.auto || fsWatcher) return;
+    try {
+      fsWatcher = watch(ws, { recursive: true }, (event, filename) => {
+        const name = String(filename || '');
+        if (!name || name.startsWith('.git')) return;
+        if (fsWatchTimer) clearTimeout(fsWatchTimer);
+        fsWatchTimer = setTimeout(() => { gitSync('event').catch(() => {}); }, 2000);
+        if (fsWatchTimer.unref) fsWatchTimer.unref();
+      });
+      if (fsWatcher.unref) fsWatcher.unref();
+    } catch {}
+  }
   applySyncTimer();
+  startSyncWatch();
+  startDaemonHintPoll();
 
   // ---------- 数据采集 ----------
   function parseCard(file) {
@@ -311,19 +1537,33 @@ export function apply(ctx, config = {}) {
       const j = JSON.parse(readFileSync(sp, 'utf8'));
       const hb = j.lastHeartbeat ? Date.parse(j.lastHeartbeat) : st.mtimeMs;
       const age = Math.max(0, Math.round((Date.now() - hb) / 1000));
-      return { alive: age <= 180, ageSec: age, mode: j.mode || null, at: j.lastHeartbeat || new Date(st.mtimeMs).toISOString() };
+      return { alive: age <= 180, ageSec: age, mode: j.mode || null, at: j.lastHeartbeat || new Date(st.mtimeMs).toISOString(), lastEvent: j.lastEvent || null, phases: j.phases || null, durationMs: j.durationMs || null };
     } catch {
       return { alive: false, ageSec: null, mode: null, at: null };
     }
   }
 
-  function collectState() {
+  async function collectState() {
+    const cards = await cardsWithStage();
+    const attention = cards.filter((card) => card.needsPerson).map((card) => ({
+      id: card.id,
+      title: card.title || '',
+      owner: card.owner || '',
+      stage: card.stage,
+      stageLabel: card.stageLabel,
+      ageMin: card.stageAgeMin ?? null,
+      question: card.attention?.question || '',
+    }));
     return {
-      role, cards: loadCards(), git: gitInfo(), devices: devices(), memory: memoryEntries(),
+      role, cards, attention, git: gitInfo(), devices: devices(), memory: memoryEntries(),
+      team: teamView.team, capabilities: teamView.caps, teamError: teamView.error || null, teamValid: teamView.valid !== false, teamExists: teamView.exists === true,
+      outbox: outboxSummary(),
+      remote: remoteSummary(),
+      experts: expertSummary(),
       a2a: a2aSnapshot(),
       sync: { ...syncState, heartbeat: syncHeartbeat() }, syncIntervalSec: syncCfg.intervalSec,
       wipLimit: WIP_LIMIT,                                        // v1.2：面板徽标（0=不限制）
-      poller: { enabled: poller.enabled, intervalSec: poller.intervalSec, autoClaim: poller.autoClaim,
+      poller: { enabled: poller.enabled, mode: poller.mode, intervalSec: poller.intervalSec, autoClaim: poller.autoClaim,
         claimStaleMin: poller.claimStaleMin, targetSessionId: poller.targetSessionId || '',
         lastRun: poller.lastRun, lastFound: poller.lastFound, lastBlocked: poller.lastBlocked,
         lastTargetSessionId: poller.lastTargetSessionId || '', claims: poller.claims.slice(-5),
@@ -337,6 +1577,15 @@ export function apply(ctx, config = {}) {
   // ---------- 任务 CRUD ----------
   function tasksDir() { return path.join(ws, 'tasks'); }
   function cardFile(id) { return path.join(tasksDir(), `${id}.md`); }
+  function taskcardCli() {
+    const candidates = [
+      config.coreDir && path.join(config.coreDir, 'taskcard', 'taskcard.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'taskcard', 'taskcard.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'taskcard', 'taskcard.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'taskcard', 'taskcard.mjs'),
+    ].filter(Boolean);
+    return candidates.find((file) => existsSync(file)) || '';
+  }
   function parseDepsOf(card) {
     return (card.deps || '').replace(/[\[\]']/g, '').split(',').map((s) => s.trim()).filter((x) => x);
   }
@@ -379,6 +1628,13 @@ export function apply(ctx, config = {}) {
     if (/^deps: .*$/m.test(text)) return text.replace(/^(deps: .*)$/m, `$1\nrework: 1`);
     return text.replace(/^(updated: .*)$/m, `$1\nrework: 1`);
   }
+  function appendHandoffLine(text, actor, to, reason) {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const line = `- ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())} [${actor}|handoff] 转交给 ${to}${reason ? `：${reason}` : ''}`;
+    if (/## 进度记录\s*\n/.test(text)) return text.replace(/(## 进度记录\s*\n)/, `$1${line}\n`);
+    return text.trimEnd() + `\n\n## 进度记录\n${line}\n`;
+  }
 
   // ---------- 任务轮询器（**自动接取 + 派发**） ----------
   //
@@ -401,7 +1657,7 @@ export function apply(ctx, config = {}) {
   const pollerStateFile = path.join(stateDir, 'poller.json');
   const legacyPollerFile = path.join(local, 'poller.json');
   const POLLER_DEFAULTS = {
-    enabled: false, intervalSec: 120, autoClaim: true, claimStaleMin: 0, targetSessionId: '',
+    enabled: false, mode: 'off', intervalSec: 120, autoClaim: true, claimStaleMin: 0, targetSessionId: '',
     lastRun: null, lastFound: [], lastBlocked: [], lastAutoClaim: [], history: [], claims: [], notified: [],
     sessions: {}, reworkNotified: {},
   };
@@ -415,6 +1671,11 @@ export function apply(ctx, config = {}) {
   if (!Array.isArray(poller.history)) poller.history = [];
   if (!poller.sessions || typeof poller.sessions !== 'object') poller.sessions = {};
   if (!poller.reworkNotified || typeof poller.reworkNotified !== 'object') poller.reworkNotified = {};
+  if (!['off', 'observe', 'notify', 'auto'].includes(poller.mode)) {
+    poller.mode = poller.enabled ? (poller.autoClaim === false ? 'notify' : 'auto') : 'off';
+  }
+  poller.enabled = poller.mode !== 'off';
+  if (poller.mode !== 'off') poller.autoClaim = poller.mode === 'auto';
   let notified = new Set(Array.isArray(poller.notified) ? poller.notified : []);   // 已注入通知的卡（持久化去重）
 
   // ---------- v1.2：轮询器单例锁（同角色双实例防重复派发） ----------
@@ -424,18 +1685,20 @@ export function apply(ctx, config = {}) {
   const pollerLockFile = path.join(stateDir, 'poller.lock');
   let pollerLock = { ok: true, note: '', holder: '' };
   function acquirePollerLock() {
-    const me = { pid: process.pid, port: config.port || 3210, role, at: new Date().toISOString() };
+    const me = { pid: process.pid, instanceId, role, at: new Date().toISOString() };
     try {
       if (existsSync(pollerLockFile)) {
         let holder = null;
         try { holder = JSON.parse(readFileSync(pollerLockFile, 'utf8')); } catch {}
         const pid = Number(holder && holder.pid) || 0;
-        const holderPort = Number(holder && holder.port) || 0;
+        const holderInstance = String((holder && holder.instanceId) || '');
         let alive = false;
         if (pid > 0) { try { process.kill(pid, 0); alive = true; } catch (e) { alive = e && e.code === 'EPERM'; } }
-        // 同 pid 且同端口 = 自己；同 pid 不同端口 / 不同 pid（活）= 另一实例（后者覆盖多进程的真实部署）
-        if (alive && (pid !== process.pid || (holderPort && holderPort !== me.port))) {
-          pollerLock = { ok: false, note: `另一个实例（pid ${pid}，端口 ${holderPort || '?'}）持有轮询器锁，本实例已停用自动派发`, holder: String(pid) };
+        // 面板已无独立端口，锁用 pid + instanceId 区分：同一实例重取 = 自己；
+        // 同进程的另一个实例或另一个存活进程 = 冲突。旧锁没有 instanceId 时按自己处理。
+        const self = pid === process.pid && (!holderInstance || holderInstance === instanceId);
+        if (alive && !self) {
+          pollerLock = { ok: false, note: `另一个实例（pid ${pid}${holderInstance ? `，${holderInstance.slice(0, 8)}` : ''}）持有轮询器锁，本实例已停用自动派发`, holder: String(pid) };
           return false;
         }
       }
@@ -452,11 +1715,14 @@ export function apply(ctx, config = {}) {
     try {
       if (!existsSync(pollerLockFile)) return;
       const holder = JSON.parse(readFileSync(pollerLockFile, 'utf8'));
-      if (Number(holder && holder.pid) === process.pid) unlinkSync(pollerLockFile);
+      if (Number(holder && holder.pid) === process.pid && (!holder.instanceId || holder.instanceId === instanceId)) unlinkSync(pollerLockFile);
     } catch {}
   }
   acquirePollerLock();
   savePoller();   // 启动即落盘一次：把旧版共享 poller.json 迁移转正到 <local>/<role>/poller.json
+  ensureAssignments().catch(() => {});
+  ensureOutbox().then(() => { drainOutbox(); startAttentionTimer(); scanAttention(); }).catch(() => {});
+  ensureExperts().then(() => scanExperts()).catch(() => {});
 
   function savePoller() {
     try {
@@ -683,12 +1949,47 @@ export function apply(ctx, config = {}) {
   }
   function resolveNoticeTargets(rec) {
     // scope 中的 T-xxx（逗号/空白分隔）→ 对应会话映射；无映射返回 []
-    const ids = String(rec.scope || '').split(/[,\s，]+/).filter((x) => /^T-\d+$/.test(x));
+    const ids = String(rec.scope || '').split(/[,\s，]+/).filter((x) => isCardId(x));
     const out = [];
     for (const tid of ids) { const sid = (poller.sessions || {})[tid]; if (sid && !out.includes(sid)) out.push(sid); }
     return out;
   }
   const NOTICE_KIND_LABEL = { ruling: '裁决请求', error: '错误上报', stop: '停止指令', info: '一般' };
+  async function deliverExpertNotice(rec, fp) {
+    await ensureExperts().catch(() => null);
+    await ensureOutbox().catch(() => null);
+    if (!outbox) return { ok: false, error: 'outbox unavailable' };
+    await refreshTeamView().catch(() => {});
+    const experts = teamView.team?.experts || {};
+    if ((experts.mode || 'off') === 'off' || !isExpertHost()) return { ok: false, error: 'expert host unavailable' };
+    let payload = {};
+    try {
+      const parsed = JSON.parse(rec.body || '{}');
+      payload = parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      payload = {};
+    }
+    const mode = rec.to;
+    const dimension = String(payload.dimension || (mode === 'reviewer' ? 'model' : 'direction'));
+    const cardId = String(payload.cardId || (isCardId(rec.scope) ? rec.scope : ''));
+    const note = String(payload.note || rec.body || '');
+    const entry = outbox.enqueue({
+      kind: 'expert',
+      stream: 'expert:' + mode,
+      key: 'expert|notice|' + rec.id,
+      payload: { mode, dimension, cardId, note, requester: rec.from || role, trigger: 'notice' },
+      now: Date.now(),
+    });
+    try {
+      let text = readFileSync(fp, 'utf8');
+      text = text.replace(/^status: .*$/m, 'status: delivered');
+      if (!/^deliveredAt: /m.test(text)) text = text.replace(/^(status: delivered)$/m, (line) => line + '\ndeliveredAt: ' + new Date().toISOString());
+      writeFileSync(fp, text);
+    } catch {}
+    drainOutbox().catch(() => {});
+    return { ok: true, entry };
+  }
+
   async function consumeNotices() {
     const res = { delivered: [], skipped: [] };
     try {
@@ -699,23 +2000,29 @@ export function apply(ctx, config = {}) {
         const fp = path.join(dir, f);
         const rec = parseNoticeFile(fp);
         if (!rec || rec.status !== 'pending') continue;
+        if (rec.to === 'guide' || rec.to === 'reviewer') {
+          const expertDelivered = await deliverExpertNotice(rec, fp);
+          if (expertDelivered.ok) res.delivered.push(rec.id);
+          else res.skipped.push(rec.id);
+          continue;
+        }
         if (rec.to !== role && rec.to !== 'all') continue;
         const label = NOTICE_KIND_LABEL[rec.kind] || rec.kind || '消息';
         const text = '【MMCAS 消息 ' + rec.id + '｜' + label + (rec.urgency === 'urgent' ? '｜紧急' : '') + '】来自 ' + rec.from + '：\n' +
           (rec.body || '') + (rec.scope ? '\n（相关：' + rec.scope + '）' : '') +
           '\n处理完成后请在面板「消息」区或 notice.mjs 回执（ack）。';
-        let ok = false;
-        if (rec.urgency === 'urgent') {
-          const targets = resolveNoticeTargets(rec);
-          if (!targets.length) { const t = pickTargetAgent(); if (t) targets.push(t.s.id); }
-          for (const sid of targets) { if (await injectToSession(sid, text, 'steer')) { ok = true; break; } }
-        } else {
-          const targets = resolveNoticeTargets(rec);
-          let sid = targets[0];
-          if (!sid) { const t = pickTargetAgent(); sid = t && t.s.id; }
-          if (sid) ok = await injectToSession(sid, text, 'queue');
-        }
-        if (ok) { writeNoticeStatus(fp, 'delivered', { deliveredAt: new Date().toISOString() }); res.delivered.push(rec.id); }
+        const targets = resolveNoticeTargets(rec);
+        let sid = targets[0];
+        if (!sid) { const t = pickTargetAgent(); sid = t && t.s.id; }
+        if (!sid) { res.skipped.push(rec.id); continue; }
+        const delivered = await deliverNotice({
+          noticeId: rec.id,
+          file: fp,
+          sessionId: sid,
+          text,
+          mode: rec.urgency === 'urgent' ? 'steer' : 'queue',
+        });
+        if (delivered.ok) res.delivered.push(rec.id);
         else res.skipped.push(rec.id);
       }
     } catch (e) {
@@ -726,7 +2033,7 @@ export function apply(ctx, config = {}) {
 
   function createNotice(payload) {
     const to = String(payload.to || '').trim();
-    if (!['modeler', 'coder', 'writer', 'all'].includes(to)) throw new Error(`非法收件方: ${to}（modeler|coder|writer|all）`);
+    if (!['modeler', 'coder', 'writer', 'guide', 'reviewer', 'all'].includes(to)) throw new Error(`非法收件方: ${to}（modeler|coder|writer|guide|reviewer|all）`);
     const kind = ['ruling', 'error', 'stop', 'info'].includes(String(payload.kind)) ? String(payload.kind) : 'info';
     const urgency = payload.urgency === 'urgent' ? 'urgent' : 'normal';
     const scope = String(payload.scope || '').trim();
@@ -750,7 +2057,7 @@ export function apply(ctx, config = {}) {
       const raw = JSON.parse(readFileSync(file, 'utf8'));
       const out = {};
       for (const [tokenRole, value] of Object.entries(raw || {})) {
-        if (VALID_ROLES.includes(tokenRole) && typeof value === 'string' && value.trim()) out[tokenRole] = value.trim();
+        if (A2A_ROLES.includes(tokenRole) && typeof value === 'string' && value.trim()) out[tokenRole] = value.trim();
       }
       return out;
     } catch { return {}; }
@@ -783,13 +2090,68 @@ export function apply(ctx, config = {}) {
   function a2aToken() {
     if (a2aCfg.token) return String(a2aCfg.token).trim();
     if (process.env.MMCAS_A2A_TOKEN) return String(process.env.MMCAS_A2A_TOKEN).trim();
-    const tokens = a2aTokens();
-    if (tokens[role]) return tokens[role];
     try {
       const file = path.join(local, 'a2a-token.txt');
-      if (existsSync(file)) return readFileSync(file, 'utf8').trim();
+      if (existsSync(file)) {
+        const value = readFileSync(file, 'utf8').trim();
+        if (value) return value;
+      }
     } catch {}
+    const tokens = a2aTokens();
+    if (tokens[role]) return tokens[role];
     return '';
+  }
+
+  function localTokenFile() {
+    return path.join(local, 'a2a-token.txt');
+  }
+  function writeLocalA2AToken(token) {
+    try {
+      mkdirSync(local, { recursive: true });
+      writeFileSync(localTokenFile(), String(token || '') + '\n');
+      return true;
+    } catch { return false; }
+  }
+  function localMembersRoster() {
+    try {
+      const file = path.join(ws, 'members.json');
+      if (!existsSync(file)) return { version: 1, members: [] };
+      return JSON.parse(readFileSync(file, 'utf8'));
+    } catch {
+      return { version: 1, members: [] };
+    }
+  }
+  function a2aTokenHashes() {
+    const out = {};
+    const roster = localMembersRoster();
+    for (const member of Array.isArray(roster.members) ? roster.members : []) {
+      if (member && member.a2aTokenHash && A2A_ROLES.includes(member.role)) out[member.a2aTokenHash] = member.role;
+    }
+    return out;
+  }
+  async function publishLocalTokenHash(token = '') {
+    const value = String(token || a2aToken() || '').trim();
+    if (!value) return { ok: false, error: '本机没有 A2A token' };
+    const members = await ensureMembersCore().catch(() => null);
+    if (!members || typeof members.setMemberToken !== 'function') return { ok: false, error: 'members 模块不可用' };
+    const info = members.readMembers(ws);
+    const device = os.hostname();
+    const member = (info.roster.members || []).find((item) => item.device === device);
+    if (!member) return { ok: false, error: `本机 ${device} 尚未在 members.json 认领` };
+    const updated = members.setMemberToken(info.roster, { device, token: value });
+    if (!updated.ok) return updated;
+    try { members.writeMembers(ws, updated.roster); } catch (error) { return { ok: false, error: String(error.message || error) }; }
+    return { ok: true, device, role: updated.member.role, hash: updated.member.a2aTokenHash };
+  }
+  function clearLocalTokenHash() {
+    const members = membersCore;
+    if (!members || typeof members.setMemberToken !== 'function') return { ok: false, error: 'members 模块不可用' };
+    const info = members.readMembers(ws);
+    const device = os.hostname();
+    const updated = members.setMemberToken(info.roster, { device, token: '' });
+    if (!updated.ok) return updated;
+    try { members.writeMembers(ws, updated.roster); } catch (error) { return { ok: false, error: String(error.message || error) }; }
+    return { ok: true, device };
   }
 
   function a2aNoticeKind(kind) {
@@ -806,6 +2168,7 @@ export function apply(ctx, config = {}) {
       loopbackOnly: (serverState.bind || a2aState.bind) === '127.0.0.1',
       role,
       tokenRoles: Object.keys(a2aTokens()),
+      tokenHashCount: Object.keys(a2aTokenHashes()).length,
       source: a2aState.source,
       sourceError: a2aState.sourceError || null,
       peers: a2aState.peers,
@@ -866,6 +2229,98 @@ export function apply(ctx, config = {}) {
   async function handleA2AMessage(rec) {
     if (!a2aModules) return false;
     if (rec.kind === 'ping') return true;
+    if (rec.scope === 'remote' && (rec.kind === 'query' || rec.kind === 'reply')) {
+      let body = {};
+      try {
+        body = JSON.parse(rec.body || '{}');
+      } catch {}
+      if (rec.kind === 'query' && body.type === 'remote-request') {
+        if (!VALID_ROLES.includes(rec.from) || !body.requestId) return false;
+        const requests = readRemoteList(REMOTE_REQUESTS);
+        if (!requests.some((item) => item.id === body.requestId && item.direction === 'in')) {
+          requests.push({
+            id: String(body.requestId),
+            direction: 'in',
+            requester: rec.from,
+            target: role,
+            reason: String(body.reason || ''),
+            minutes: Math.min(Math.max(Number(body.minutes) || 15, 1), 60),
+            token: String(body.token || ''),
+            at: new Date().toISOString(),
+            status: 'pending',
+          });
+          writeRemoteList(REMOTE_REQUESTS, requests);
+        }
+        return true;
+      }
+      if (rec.kind === 'reply' && body.type === 'remote-lease') {
+        const leases = readRemoteList(REMOTE_LEASES).filter((item) => !(item.direction === 'out' && item.target === rec.from));
+        leases.push({
+          direction: 'out',
+          target: rec.from,
+          requester: role,
+          token: String(body.token || ''),
+          expiresAt: body.expiresAt,
+          requestId: String(body.requestId || ''),
+          at: new Date().toISOString(),
+        });
+        writeRemoteList(REMOTE_LEASES, leases);
+        const requests = readRemoteList(REMOTE_REQUESTS).map((item) => (item.id === body.requestId ? { ...item, status: 'approved' } : item));
+        writeRemoteList(REMOTE_REQUESTS, requests);
+        return true;
+      }
+      if (rec.kind === 'reply' && body.type === 'remote-deny') {
+        const requests = readRemoteList(REMOTE_REQUESTS).map((item) => (item.id === body.requestId ? { ...item, status: 'denied' } : item));
+        writeRemoteList(REMOTE_REQUESTS, requests);
+        return true;
+      }
+    }
+    if (rec.to === 'guide' || rec.to === 'reviewer') {
+      await refreshTeamView().catch(() => {});
+      await ensureExperts().catch(() => null);
+      await ensureExpertHaCore().catch(() => null);
+      const experts = teamView.team.experts || {};
+      if (!isExpertHost() || (experts.mode || 'off') === 'off') return false;
+      let payload = {};
+      try {
+        const parsed = JSON.parse(rec.body || '{}');
+        payload = parsed && typeof parsed === 'object' ? parsed : {};
+      } catch {
+        payload = { note: rec.body };
+      }
+      const mode = rec.to;
+      const dimension = String(payload.dimension || (mode === 'reviewer' ? 'model' : 'direction'));
+      const cardId = String(payload.cardId || (isCardId(rec.scope) ? rec.scope : ''));
+      const note = String(payload.note || rec.body || '');
+      const store = await ensureOutbox().catch(() => null);
+      if (!store) return false;
+      store.enqueue({
+        kind: 'expert',
+        stream: 'expert:' + mode,
+        key: 'expert|' + rec.id,
+        payload: { mode, dimension, cardId, note, requester: rec.from, trigger: 'a2a' },
+        now: Date.now(),
+      });
+      drainOutbox().catch(() => {});
+      return true;
+    }
+    if (rec.kind === 'info' && rec.scope === 'sync') {
+      try {
+        const body = JSON.parse(rec.body || '{}');
+        if (body && body.type === 'sync-hint') {
+          const prevAt = Date.parse(syncState.hint.lastAt || '');
+          const duplicate = body.head && body.head === syncState.hint.lastHead
+            && Number.isFinite(prevAt) && Date.now() - prevAt < 5000;
+          if (!duplicate) {
+            syncState.hint.received++;
+            syncState.hint.lastAt = new Date().toISOString();
+            syncState.hint.lastHead = body.head || null;
+            if (syncCfg.auto) gitSync('hint').catch(() => {});
+          }
+          return true;
+        }
+      } catch {}
+    }
     const text = a2aModules.protocol.formatMessage(rec);
     const urgent = a2aModules.protocol.isUrgent(rec);
     const targets = resolveNoticeTargets(rec);
@@ -873,48 +2328,68 @@ export function apply(ctx, config = {}) {
       const target = pickTargetAgent();
       if (target) targets.push(target.s.id);
     }
-    for (const sid of targets) {
-      if (await injectToSession(sid, text, urgent ? 'steer' : 'queue')) return true;
-    }
-    return false;
+    if (!targets.length) return false;
+    const sid = targets[0];
+    const delivered = await deliverInject({
+      sessionId: sid,
+      text,
+      mode: urgent ? 'steer' : 'queue',
+      stream: 'a2a:' + rec.id,
+      key: 'a2a|' + rec.id + '|' + sid,
+    });
+    return delivered.ok || delivered.pending;
   }
 
   function a2aClientCtx() {
+    const peers = { ...(a2aState.peers || {}) };
+    const expertHost = teamView.team?.experts?.host || '';
+    if (expertHost) {
+      if (expertHost === role) {
+        for (const expertMode of ['guide', 'reviewer']) {
+          if (!peers[expertMode]) {
+            peers[expertMode] = { ip: a2aState.bind || '127.0.0.1', port: a2aState.port || Number(a2aCfg.port || 19400), online: true };
+          }
+        }
+      } else if (peers[expertHost]) {
+        for (const expertMode of ['guide', 'reviewer']) {
+          if (!peers[expertMode]) {
+            peers[expertMode] = { ...peers[expertHost], online: peers[expertHost].online !== false };
+          }
+        }
+      }
+    }
+    for (const [peerRole, peer] of Object.entries(a2aCfg.peers || {})) {
+      if (peers[peerRole]) peers[peerRole] = { ...peers[peerRole], online: true };
+    }
     return {
       from: role,
       token: a2aToken(),
       tokens: a2aTokens(),
       port: a2aState.port,
-      peers: a2aState.peers,
+      peers,
       timeoutMs: Number(a2aCfg.timeoutMs || 3000),
       retries: Number(a2aCfg.retries === undefined ? 1 : a2aCfg.retries),
     };
   }
 
   async function sendA2AMessage(payload) {
-    const fallback = (reason) => {
-      const rec = createNotice({
-        to: payload.to,
-        kind: a2aNoticeKind(payload.kind),
-        urgency: payload.urgency,
-        scope: payload.scope,
-        body: '（A2A ' + (reason || '不可达') + '，已回落文件通道）\n' + payload.body,
-      });
-      a2aState.fallback++;
-      return { ok: true, mode: 'notice', id: rec.id, error: reason || null };
-    };
-    if (!a2aState.running || !a2aModules) return fallback(a2aState.error || '未运行');
-    try {
-      const result = await a2aModules.client.sendMessage(payload, a2aClientCtx());
-      if (result.ok) {
-        a2aState.sent++;
-        a2aState.lastSentAt = new Date().toISOString();
-        return { ok: true, mode: result.mode || 'a2a', id: result.id, peer: result.peer, results: result.results };
-      }
-      return fallback(result.error || 'A2A 发送失败');
-    } catch (err) {
-      return fallback(err.message);
+    if (!a2aState.running || !a2aModules) return a2aFallback(payload, a2aState.error || '未运行');
+    const store = await ensureOutbox().catch(() => null);
+    if (!store) return sendA2ADirect(payload);
+    const entry = store.enqueue({
+      kind: 'a2a-send',
+      stream: 'a2a-send:' + payload.to,
+      key: 'a2a-send|' + randomUUID(),
+      payload,
+      now: Date.now(),
+    });
+    await drainOutbox();
+    const after = store.get(entry.id);
+    if (after?.state === 'done') return after.result || { ok: true, mode: 'a2a', id: after.id };
+    if (['pending', 'waiting', 'running'].includes(after?.state)) {
+      return { ok: true, mode: 'queued', id: after.id, error: after.lastError || null };
     }
+    return a2aFallback(payload, after?.lastError || 'A2A 发送失败');
   }
 
   async function startA2A() {
@@ -922,12 +2397,19 @@ export function apply(ctx, config = {}) {
       a2aState.error = 'A2A 已禁用（config.a2a.enabled=false）';
       return;
     }
-    const tokens = a2aTokens();
-    const token = a2aToken();
-    if (!token && !Object.keys(tokens).length) {
-      a2aState.error = '未配置 a2a-token.txt / a2a-tokens.json（A2A 关闭，notices 仍可用）';
+    const overrides = teamView.team?.transport?.overrides || {};
+    if (overrides.a2a === false || overrides.tailscale === false) {
+      a2aState.error = `A2A 已由 transport.overrides 关闭（${overrides.a2a === false ? 'a2a' : 'tailscale'}=false）`;
       return;
     }
+    const tokens = a2aTokens();
+    let token = a2aToken();
+    if (!token) {
+      token = randomBytes(32).toString('base64url');
+      writeLocalA2AToken(token);
+    }
+    if (!a2aSuppressPublish) await publishLocalTokenHash(token).catch(() => null);
+    const hashes = a2aTokenHashes();
     try {
       a2aModules = await loadA2ACore(config.coreDir);
       const discovery = a2aModules.discovery.discoverPeers({
@@ -941,8 +2423,10 @@ export function apply(ctx, config = {}) {
       const build = async (bindAddress) => {
         const server = a2aModules.server.createA2AServer({
           role,
+          roles: ['guide', 'reviewer'],
           token,
           tokens,
+          tokenHashes: hashes,
           bind: bindAddress,
           port,
           stateFile: path.join(local, 'a2a-state.json'),
@@ -1163,6 +2647,53 @@ export function apply(ctx, config = {}) {
     const mmcasHome = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
     return process.env.DSH_HOME || path.join(mmcasHome, 'dsh-home');
   }
+  function mmcasHomeDir() {
+    return process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
+  }
+  function expertPromptOverride(mode, dimension) {
+    const file = path.join(mmcasHomeDir(), 'prompts', mode, `${dimension}.md`);
+    try {
+      if (!existsSync(file)) return '';
+      return readFileSync(file, 'utf8').trim().slice(0, 4000);
+    } catch {
+      return '';
+    }
+  }
+  function providerConfigPath() {
+    if (process.env.MMCAS_PROVIDERS) return String(process.env.MMCAS_PROVIDERS);
+    const candidates = [
+      path.resolve(PANEL_HERE, '..', '..', '..', 'config', 'providers.yaml'),
+      path.resolve(PANEL_HERE, '..', '..', '..', '..', 'config', 'providers.yaml'),
+      config.coreDir && path.resolve(String(config.coreDir), '..', '..', 'config', 'providers.yaml'),
+      path.join(ws, '..', 'config', 'providers.yaml'),
+      path.join(process.cwd(), 'config', 'providers.yaml'),
+      path.join(mmcasHomeDir(), 'providers.yaml'),
+    ].filter(Boolean);
+    return candidates.find((file) => existsSync(file)) || candidates[0];
+  }
+  function findSwitchProviderCli() {
+    const candidates = [
+      config.coreDir && path.join(String(config.coreDir), 'switch-provider.mjs'),
+      path.join(PANEL_HERE, '..', '..', 'core', 'switch-provider.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'switch-provider.mjs'),
+      path.join(PANEL_HERE, '..', '..', '..', '..', 'core', 'switch-provider.mjs'),
+      path.join(process.cwd(), 'packages', 'core', 'switch-provider.mjs'),
+    ].filter(Boolean);
+    return candidates.find((file) => existsSync(file)) || '';
+  }
+  function memoryEmbedPath() {
+    return path.join(mmcasHomeDir(), 'memory-embed.json');
+  }
+  function findMemoryCli(name) {
+    const candidates = [
+      config.coreDir && path.join(String(config.coreDir), 'memory', name),
+      path.join(PANEL_HERE, '..', '..', 'core', 'memory', name),
+      path.join(PANEL_HERE, '..', '..', '..', 'core', 'memory', name),
+      path.join(PANEL_HERE, '..', '..', '..', '..', 'core', 'memory', name),
+      path.join(process.cwd(), 'packages', 'core', 'memory', name),
+    ].filter(Boolean);
+    return candidates.find((file) => existsSync(file)) || '';
+  }
   function readJsonFile(file) {
     try {
       const j = JSON.parse(readFileSync(file, 'utf8'));
@@ -1294,7 +2825,9 @@ export function apply(ctx, config = {}) {
   }
 
   async function tickPoller(force) {
-    if (!poller.enabled && !force) return { skipped: 'poller disabled' };
+    const effectiveMode = poller.mode === 'off' ? (force ? (poller.autoClaim ? 'auto' : 'notify') : 'off') : poller.mode;
+    if (effectiveMode === 'off') return { skipped: 'poller off' };
+    await ensureAssignments().catch(() => null);
     // v1.2 单例锁：被其他实例持锁时不动作（每 tick 顺带重试获取，主实例退出后可自动接管）
     if (!pollerLock.ok) { acquirePollerLock(); if (!pollerLock.ok) return { skipped: 'locked by another instance', lock: pollerLock.note }; }
     const released = releaseStaleClaims();
@@ -1304,6 +2837,14 @@ export function apply(ctx, config = {}) {
     poller.lastBlocked = scan.blocked.map((c) => c.id);
     const tick = { at: poller.lastRun, ready: poller.lastFound, blocked: poller.lastBlocked,
       claimed: [], dispatched: [], released, note: '', target: '', newSessions: [], rework: [] };
+    if (effectiveMode === 'observe') {
+      tick.wouldClaim = scan.ready.map((c) => c.id);
+      tick.wouldDispatch = scan.ready.map((c) => c.id);
+      tick.note = 'observe 模式：只记录候选，不写卡、不注入';
+      poller.history = poller.history.concat([tick]).slice(-20);
+      savePoller();
+      return tick;
+    }
     for (const card of scan.ready) {
       // v1.2：派发前二次读卡（只认文件最末状态——防重编号/打回/并发接取后的过期快照派发）
       const fresh = loadCards().find((c) => c.id === card.id);
@@ -1325,8 +2866,10 @@ export function apply(ctx, config = {}) {
         }
         if (!targetId) { targetId = await createSessionForCard(fresh); viaNew = true; }
         if (!targetId) { tick.note = fresh.id + ' 续做失败：原会话不存在且新建会话失败（下轮重试）'; continue; }
+        const assignment = ensureAssignment(fresh.id, targetId);
+        poller.sessions[fresh.id] = targetId;
         let claimed = false;
-        if (poller.autoClaim) {
+        if (effectiveMode === 'auto') {
           const chk = checkTransition(fresh, 'doing');
           if (!chk.ok) { tick.note = fresh.id + ' 未能接取: ' + chk.reason; continue; }
           try {
@@ -1337,9 +2880,18 @@ export function apply(ctx, config = {}) {
           } catch (e) { tick.note = fresh.id + ' 接取写盘失败: ' + String(e); continue; }
         }
         const text = '任务轮询器：' + fresh.id + '「' + (fresh.title || '') + '」被打回（第 ' + reworkCount + ' 轮），请继续处理——打回原因见卡面批注。完成后按纪律置 done。';
-        const ok = await injectToSession(targetId, text, 'queue');
+        const delivered = await deliverInject({
+          cardId: fresh.id,
+          sessionId: targetId,
+          text,
+          mode: 'queue',
+          claim: claimed,
+          assignmentId: assignment?.id,
+          stream: 'card:' + fresh.id,
+          notifyCard: true,
+        });
+        const ok = delivered.ok;
         if (ok) {
-          poller.sessions[fresh.id] = targetId;
           poller.reworkNotified[fresh.id] = reworkCount;
           tick.dispatched.push(fresh.id);
           if (claimed) tick.claimed.push(fresh.id);
@@ -1347,22 +2899,32 @@ export function apply(ctx, config = {}) {
           if (viaNew) tick.newSessions.push(targetId);
           tick.target = targetId;
         } else {
+          if (assignment) assignments.ended(assignment.id, 'failed', 'inject failed');
           if (claimed) { try { setCardStatus(fresh, 'todo'); } catch {} }
           tick.note = fresh.id + ' 续做注入失败，已回滚（下轮重试）';
         }
         continue;
       }
-      // 新卡路径（T2.2）：新建会话（失败回退"最近活跃"）→ 认领 → 注入
-      let targetId = await createSessionForCard(fresh);
-      const viaNew = !!targetId;
+      // 新卡路径（T2.2）：优先复用本卡已有会话（失败重试不产生孤儿会话）→ 认领 → 注入
+      let targetId = '';
+      let viaNew = false;
+      const prev = poller.sessions[fresh.id] || '';
+      if (prev) {
+        let exists = false;
+        try { exists = ((ctx.sessions && typeof ctx.sessions.list === 'function' ? ctx.sessions.list() : []) || []).some((s) => s && s.id === prev); } catch {}
+        if (exists) targetId = prev;
+      }
+      if (!targetId) { targetId = await createSessionForCard(fresh); viaNew = !!targetId; }
       if (!targetId) {
         const excl = sessionsProcessedCard(fresh.id);
         const tgt = pickTargetAgent(excl);
         if (!tgt) { tick.note = '没有可注入的活跃会话（提示已保留，下轮重试）'; break; }
         targetId = tgt.s && tgt.s.id;
       }
+      const assignment = ensureAssignment(fresh.id, targetId);
+      poller.sessions[fresh.id] = targetId;
       let claimed = false;
-      if (poller.autoClaim) {
+      if (effectiveMode === 'auto') {
         const chk = checkTransition(fresh, 'doing');
         if (!chk.ok) { tick.note = fresh.id + ' 未能接取: ' + chk.reason; continue; }   // 不加 notified ⇒ 下轮再试
         try {
@@ -1378,15 +2940,25 @@ export function apply(ctx, config = {}) {
       const text = claimed
         ? '任务轮询器：已**自动接取** ' + fresh.id + '「' + (fresh.title || '') + '」（todo→doing，owner=你）。请直接读取任务卡开始工作（不要重复认领）；完成后按纪律置 done。'
         : '任务轮询器：检测到就绪任务 ' + fresh.id + '「' + (fresh.title || '') + '」（priority ' + (fresh.priority || 'P1') + '，owner=你）。请按接取规则执行：读取任务卡，认领（todo→doing），开始工作。';
-      const ok = await injectToSession(targetId, text, 'queue');
+      const delivered = await deliverInject({
+        cardId: fresh.id,
+        sessionId: targetId,
+        text,
+        mode: 'queue',
+        claim: claimed,
+        assignmentId: assignment?.id,
+        stream: 'card:' + fresh.id,
+        notifyCard: true,
+      });
+      const ok = delivered.ok;
       if (ok) {
-        poller.sessions[fresh.id] = targetId;
         notified.add(fresh.id);
         tick.dispatched.push(fresh.id);
         if (claimed) tick.claimed.push(fresh.id);
         if (viaNew) tick.newSessions.push(targetId);
         tick.target = targetId || '';
       } else {
+        if (assignment) assignments.ended(assignment.id, 'failed', 'inject failed');
         if (claimed) {                                                               // 回滚，绝不把卡挂在没人干的状态
           try { setCardStatus(fresh, 'todo'); } catch {}
           poller.claims = poller.claims.filter((x) => x.id !== fresh.id);
@@ -1413,6 +2985,8 @@ export function apply(ctx, config = {}) {
     for (const id of Object.keys(poller.reworkNotified || {})) {
       if (!byId.get(id)) { delete poller.reworkNotified[id]; delete poller.sessions[id]; }
     }
+    try { await scanAttention().catch(() => {}); } catch {}
+    try { await drainOutbox(); } catch {}
     poller.history = poller.history.concat([tick]).slice(-20);
     savePoller();
     return tick;
@@ -1422,26 +2996,38 @@ export function apply(ctx, config = {}) {
   function applyPollerState() {
     if (pollerTimer) clearInterval(pollerTimer);
     pollerTimer = null;
-    if (poller.enabled) {
+    if (poller.mode !== 'off') {
       setTimeout(() => tickPoller().catch(() => {}), 1500);       // 启动后稍等再跑，避免与面板首帧抢 IO
       pollerTimer = setInterval(() => tickPoller().catch(() => {}), (poller.intervalSec || 120) * 1000);
     }
   }
   applyPollerState();
   function execOnSlave(role_, cmd, timeoutSec) {
-    if (role !== 'modeler') return { ok: false, error: 'exec 仅 Master（modeler）可用' };
-    if (!['coder', 'writer'].includes(role_)) return { ok: false, error: '目标角色必须为 coder 或 writer' };
+    if (!teamView.caps.remoteControl) return { ok: false, error: '远程控制不可用（legacy 下仅 modeler；equal 模式全员可用）' };
+    if (!VALID_ROLES.includes(role_)) return { ok: false, error: '目标角色必须为 modeler/coder/writer' };
+    const lease = activeRemoteLease(role_);
+    if (!lease) return { ok: false, needsLease: true, error: '需要目标端授权：先在总控发起远程控制请求，由对方确认' };
     const devs = devices();
     const d = devs[role_];
-    if (!d || !d.ip) return { ok: false, error: `设备 ${role} 未上线` };
-    if (!d.user) return { ok: false, error: `设备 ${role} 缺少用户名（%LOCALAPPDATA%\\mmcas\\devices.json 的 user 字段）` };
-    const key = path.join(local, 'master-key', 'mmcas-master');
-    if (!existsSync(key)) return { ok: false, error: '缺少 Master SSH 私钥' };
+    if (!d || !d.ip) return { ok: false, error: `设备 ${role_} 未上线` };
+    if (!d.user) return { ok: false, error: `设备 ${role_} 缺少用户名（%LOCALAPPDATA%\\mmcas\\devices.json 的 user 字段）` };
+    const keyCandidates = [
+      path.join(local, 'remote-keys', role, `mmcas-${role}`),
+      path.join(local, 'master-key', 'mmcas-master'),
+    ];
+    const key = keyCandidates.find((candidate) => existsSync(candidate));
+    if (!key) return { ok: false, error: `缺少 ${role} 的远程控制 SSH 私钥（remote-keys/${role} 或 master-key）` };
     const secs = Math.min(Math.max(timeoutSec || 30, 5), 300);
     const r = spawnSync('ssh', [
       '-i', key, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', '-o', 'BatchMode=yes',
       `${d.user}@${d.ip}`, cmd,
     ], { encoding: 'utf8', timeout: secs * 1000, windowsHide: true });
+    try {
+      appendFileSync(path.join(local, 'remote-audit.log'), JSON.stringify({
+        at: new Date().toISOString(), from: role, target: role_, requestId: lease.requestId,
+        ok: r.status === 0, code: r.status ?? null,
+      }) + '\n');
+    } catch {}
     return {
       ok: r.status === 0,
       code: r.status ?? null,
@@ -1579,27 +3165,232 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  const server = createServer(async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  const handleManagementRequest = async (req, res, options = {}) => {
+    if (!options.sameOrigin) {
+      // Standalone/test server only. Production mounts on DSH's same-origin
+      // /mmcas route, where the browser trust fence below replaces CORS.
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    } else {
+      const connection = typeof ctx.get === 'function' ? ctx.get('connection') : null;
+      if (connection && typeof connection.requestRejection === 'function') {
+        const rejection = connection.requestRejection(req);
+        if (rejection !== undefined) { res.writeHead(rejection); res.end(); return; }
+      }
+    }
     res.setHeader('Cache-Control', 'no-store');
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
     const url = new URL(req.url, 'http://x');
+    // Same-origin mount under /mmcas (web and dsh-app:// desktop). Tests and
+    // standalone legacy deployments call /api/* directly.
+    if (url.pathname === '/mmcas') url.pathname = '/';
+    else if (url.pathname.startsWith('/mmcas/')) url.pathname = url.pathname.slice('/mmcas'.length);
     const p = url.pathname;
+    try { await refreshTeamView(); } catch {}
+    if (teamView.valid === false && !['GET', 'OPTIONS'].includes(req.method) && p !== '/api/team') {
+      return json(res, 409, { ok: false, error: 'team.json 非法：' + (teamView.error || 'unknown') });
+    }
 
-    if (p === '/api/state' && req.method === 'GET') return json(res, 200, collectState());
+    if (p === '/api/state' && req.method === 'GET') return json(res, 200, await collectState());
+    if (p === '/api/team' && req.method === 'GET') {
+      return json(res, 200, { ok: true, team: teamView.team, file: TEAM_FILE, exists: teamView.exists, error: teamView.error || null, valid: teamView.valid !== false });
+    }
+    if (p === '/api/team' && req.method === 'POST') {
+      const core = await ensureTeamCore().catch(() => null);
+      if (!core || typeof core.normalizeTeam !== 'function') return json(res, 500, { ok: false, error: 'team 模块不可用' });
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const current = teamView.team || {};
+      if (b.experts && typeof b.experts === 'object' && teamView.exists === true && !teamView.caps.manageExperts) {
+        const curEx = current.experts || {};
+        const nextEx = b.experts;
+        const curHa = curEx.ha || {};
+        const nextHa = nextEx.ha || {};
+        const pick = (value, fallback) => value === undefined ? fallback : value;
+        const changed = String(curEx.mode || '') !== String(pick(nextEx.mode, curEx.mode || ''))
+          || String(curEx.host || '') !== String(pick(nextEx.host, curEx.host || ''))
+          || !!(curEx.guide && curEx.guide.enabled) !== !!(nextEx.guide ? pick(nextEx.guide.enabled, curEx.guide && curEx.guide.enabled) : (curEx.guide && curEx.guide.enabled))
+          || !!(curEx.reviewer && curEx.reviewer.enabled) !== !!(nextEx.reviewer ? pick(nextEx.reviewer.enabled, curEx.reviewer && curEx.reviewer.enabled) : (curEx.reviewer && curEx.reviewer.enabled))
+          || Number((curEx.guide && curEx.guide.dailyBudgetCny) || 0) !== Number((nextEx.guide ? pick(nextEx.guide.dailyBudgetCny, curEx.guide && curEx.guide.dailyBudgetCny) : (curEx.guide && curEx.guide.dailyBudgetCny)) || 0)
+          || Number((curEx.reviewer && curEx.reviewer.dailyBudgetCny) || 0) !== Number((nextEx.reviewer ? pick(nextEx.reviewer.dailyBudgetCny, curEx.reviewer && curEx.reviewer.dailyBudgetCny) : (curEx.reviewer && curEx.reviewer.dailyBudgetCny)) || 0)
+          || !!curHa.enabled !== !!pick(nextHa.enabled, curHa.enabled);
+        if (changed) return json(res, 403, { ok: false, error: '只有 captain/deputy 可修改专家宿主/模式/预算/HA' });
+      }
+      if (b.transport && typeof b.transport === 'object' && !String(b.transport.profile || '').trim()) {
+        return json(res, 400, {
+          ok: false,
+          error: '请选择传输方案',
+          errors: [{ code: 'transport_profile_missing', field: 'transport.profile', message: '未选择传输方案', fix: '在团队设置中选择 github-only / tailscale-hybrid / relay-hybrid / relay-only' }],
+        });
+      }
+      if (b.transport && typeof b.transport === 'object' && b.transport.profile && !core.TRANSPORT_PROFILE_IDS.includes(String(b.transport.profile))) {
+        return json(res, 400, { ok: false, error: `非法 transport profile: ${b.transport.profile}` });
+      }
+      const nextTransport = (() => {
+        if (!b.transport || typeof b.transport !== 'object') return current.transport;
+        const incoming = { ...b.transport };
+        const changed = incoming.profile && current.transport && incoming.profile !== current.transport.profile;
+        const base = changed ? {} : (current.transport || {});
+        if (changed) {
+          delete incoming.factSource;
+          delete incoming.fastPath;
+          delete incoming.backupExportRequired;
+        }
+        return {
+          ...base,
+          ...incoming,
+          relay: {
+            ...((base.relay && typeof base.relay === 'object') ? base.relay : {}),
+            ...((incoming.relay && typeof incoming.relay === 'object') ? incoming.relay : {}),
+          },
+        };
+      })();
+      const next = {
+        ...current,
+        ...b,
+        tailscale: { ...(current.tailscale || {}), ...(b.tailscale && typeof b.tailscale === 'object' ? b.tailscale : {}) },
+        permissions: { ...(current.permissions || {}), ...(b.permissions && typeof b.permissions === 'object' ? b.permissions : {}) },
+        experts: { ...(current.experts || {}), ...(b.experts && typeof b.experts === 'object' ? b.experts : {}) },
+        transport: nextTransport,
+      };
+      if (typeof b.mode === 'string' && !b.permissions) next.permissions = { ...(current.permissions || {}), mode: b.mode };
+      const team = core.normalizeTeam(next);
+      const strictTransport = b.transport && typeof b.transport === 'object';
+      const transportCheck = core.validateTransport(team, { strict: strictTransport });
+      if (!transportCheck.ok) {
+        return json(res, 400, {
+          ok: false,
+          error: '传输方案依赖不完整',
+          errors: (transportCheck.issues || []).filter((item) => item.severity === 'error'),
+        });
+      }
+      const check = core.validateTeam(team);
+      if (!check.ok) return json(res, 400, { ok: false, error: check.errors.join('; ') });
+      const oldCaptain = teamView.exists ? String((teamView.team || {}).captain || '') : '';
+      if (teamView.valid !== false && oldCaptain && team.captain !== oldCaptain && role !== oldCaptain && b.confirmCaptain !== true) {
+        return json(res, 403, { ok: false, error: `队长变更需当前队长 ${oldCaptain} 确认（或带 confirmCaptain=true）` });
+      }
+      try {
+        writeFileSync(TEAM_FILE, JSON.stringify(team, null, 2) + '\n');
+      } catch (error) {
+        return json(res, 500, { ok: false, error: String(error.message || error) });
+      }
+      await refreshTeamView().catch(() => {});
+      return json(res, 200, { ok: true, team: teamView.team, valid: teamView.valid !== false });
+    }
+
+    // ---- v1.8.1：设置中心数据面（Models / Memory） ----
+    if (p === '/api/providers' && req.method === 'GET') {
+      const cli = findSwitchProviderCli();
+      const configPath = providerConfigPath();
+      if (!cli) return json(res, 500, { ok: false, error: '未找到 switch-provider.mjs' });
+      if (!existsSync(configPath)) return json(res, 404, { ok: false, error: `未找到 providers.yaml: ${configPath}` });
+      const r = spawnSync(process.execPath, [cli, 'list', '--config', configPath, '--json'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+      let data = null;
+      try { data = JSON.parse(String(r.stdout || '').trim()); } catch {}
+      if (!data) return json(res, 500, { ok: false, error: String(r.stderr || r.stdout || 'provider 列表解析失败').trim().slice(0, 300) });
+      return json(res, 200, { ok: true, configPath, providers: data.providers || [] });
+    }
+    if (p === '/api/providers/switch' && req.method === 'POST') {
+      const cli = findSwitchProviderCli();
+      const configPath = providerConfigPath();
+      if (!cli) return json(res, 500, { ok: false, error: '未找到 switch-provider.mjs' });
+      if (!existsSync(configPath)) return json(res, 404, { ok: false, error: `未找到 providers.yaml: ${configPath}` });
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const id = String(b.id || '').trim();
+      if (!id) return json(res, 400, { ok: false, error: 'id 必填' });
+      const dshHome = auditDshHome();
+      const profiles = ['web'];
+      if (existsSync(path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'))) profiles.push('desktop');
+      const args = [cli, 'switch', id, '--config', configPath, '--dsh-home', dshHome, '--profiles', profiles.join(',')];
+      if (b.model !== undefined && String(b.model).trim()) args.push('--model', String(b.model).trim());
+      if (b.dryRun === true) args.push('--dry-run');
+      const r = spawnSync(process.execPath, args, { cwd: ws, encoding: 'utf8', timeout: 60000, windowsHide: true });
+      const out = String(r.stdout || '').trim();
+      if (r.status !== 0) return json(res, 400, { ok: false, error: String(r.stderr || out || '切换失败').trim().slice(0, 400) });
+      return json(res, 200, { ok: true, dryRun: b.dryRun === true, out: out.slice(0, 2000), profiles });
+    }
+    if (p === '/api/memory/config' && req.method === 'GET') {
+      const file = memoryEmbedPath();
+      let cfg = null;
+      try { cfg = JSON.parse(readFileSync(file, 'utf8')); } catch {}
+      const safe = cfg && typeof cfg === 'object' ? {
+        provider: cfg.provider === 'openai' ? 'openai' : 'hash',
+        endpoint: String(cfg.endpoint || ''),
+        model: String(cfg.model || ''),
+        apiKeyEnv: String(cfg.apiKeyEnv || ''),
+        dim: Number(cfg.dim) || 0,
+        batchSize: Number(cfg.batchSize) || 0,
+        timeoutMs: Number(cfg.timeoutMs) || 0,
+        maxChars: Number(cfg.maxChars) || 0,
+      } : { provider: 'hash', endpoint: '', model: '', apiKeyEnv: '', dim: 0, batchSize: 0, timeoutMs: 0, maxChars: 0 };
+      return json(res, 200, { ok: true, exists: !!cfg, file, config: safe });
+    }
+    if (p === '/api/memory/config' && req.method === 'PUT') {
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const provider = b.provider === 'openai' ? 'openai' : 'hash';
+      if (provider === 'openai' && !String(b.endpoint || '').trim()) return json(res, 400, { ok: false, error: 'openai 需要 endpoint' });
+      if (provider === 'openai' && !String(b.model || '').trim()) return json(res, 400, { ok: false, error: 'openai 需要 model' });
+      const cfg = {
+        version: 1,
+        provider,
+        endpoint: String(b.endpoint || '').trim(),
+        model: String(b.model || '').trim(),
+        apiKeyEnv: String(b.apiKeyEnv || '').trim(),
+        dim: Math.max(0, Number(b.dim) || 0),
+        batchSize: Math.max(0, Number(b.batchSize) || 0),
+        timeoutMs: Math.max(0, Number(b.timeoutMs) || 0),
+        maxChars: Math.max(0, Number(b.maxChars) || 0),
+      };
+      try {
+        mkdirSync(path.dirname(memoryEmbedPath()), { recursive: true });
+        writeFileSync(memoryEmbedPath(), JSON.stringify(cfg, null, 2) + '\n');
+      } catch (error) {
+        return json(res, 500, { ok: false, error: String(error.message || error) });
+      }
+      return json(res, 200, { ok: true, file: memoryEmbedPath(), config: { ...cfg, apiKeyEnv: cfg.apiKeyEnv } });
+    }
+    if (p === '/api/memory/stats' && req.method === 'GET') {
+      const cli = findMemoryCli('memory-index.mjs');
+      if (!cli) return json(res, 500, { ok: false, error: '未找到 memory-index.mjs' });
+      const stale = String(url.searchParams.get('staleDays') || '30');
+      const r = spawnSync(process.execPath, [cli, '--workspace', ws, '--stats', '--stale-days', stale, '--json'], { encoding: 'utf8', timeout: 60000, windowsHide: true });
+      const raw = String(r.stdout || '').trim();
+      const resultLine = raw.split(/\r?\n/).reverse().find((line) => line.startsWith('INDEX_RESULT='));
+      let data = null;
+      try { data = JSON.parse(resultLine ? resultLine.slice('INDEX_RESULT='.length) : raw); } catch {}
+      if (!data) return json(res, 500, { ok: false, error: String(r.stderr || raw || '统计失败').trim().slice(0, 300) });
+      return json(res, 200, { ok: true, ...data });
+    }
+    if (p === '/api/memory/archive' && req.method === 'POST') {
+      const cli = findMemoryCli('memory-archive.mjs');
+      if (!cli) return json(res, 500, { ok: false, error: '未找到 memory-archive.mjs' });
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const before = String(b.before || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(before)) return json(res, 400, { ok: false, error: 'before 必须是 YYYY-MM-DD' });
+      const args = [cli, '--workspace', ws, '--before', before, '--json'];
+      if (b.apply === true) args.push('--apply');
+      const r = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 120000, windowsHide: true });
+      let data = null;
+      try { data = JSON.parse(String(r.stdout || '').trim()); } catch {}
+      if (!data) return json(res, 500, { ok: false, error: String(r.stderr || r.stdout || '归档失败').trim().slice(0, 300) });
+      return json(res, 200, { ok: true, ...data });
+    }
 
     if (p === '/api/terminal/status' && req.method === 'GET') {
       return json(res, 200, terminalSnapshot(Number(url.searchParams.get('since') || 0)));
     }
     if (p === '/api/terminal/open' && req.method === 'POST') {
-      if (role !== 'modeler') return json(res, 403, { ok: false, error: '半交互终端仅 Master 可用' });
+      if (!teamView.caps.terminal) return json(res, 403, { ok: false, error: '终端不可用（legacy 下仅 modeler；equal 模式全员可用）' });
       return json(res, 200, terminalOpen());
     }
     if (p === '/api/terminal/input' && req.method === 'POST') {
-      if (role !== 'modeler') return json(res, 403, { ok: false, error: '半交互终端仅 Master 可用' });
+      if (!teamView.caps.terminal) return json(res, 403, { ok: false, error: '终端不可用（legacy 下仅 modeler；equal 模式全员可用）' });
       const b = await readBody(req);
       if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
       return json(res, 200, terminalInput(b.data));
@@ -1608,7 +3399,7 @@ export function apply(ctx, config = {}) {
       return json(res, 200, terminalSnapshot(Number(url.searchParams.get('since') || 0)));
     }
     if (p === '/api/terminal/close' && req.method === 'POST') {
-      if (role !== 'modeler') return json(res, 403, { ok: false, error: '半交互终端仅 Master 可用' });
+      if (!teamView.caps.terminal) return json(res, 403, { ok: false, error: '终端不可用（legacy 下仅 modeler；equal 模式全员可用）' });
       return json(res, 200, terminalClose());
     }
 
@@ -1620,15 +3411,28 @@ export function apply(ctx, config = {}) {
       return json(res, 200, { ok: true, ...a2aSnapshot() });
     }
     if (p === '/api/a2a/tokens' && req.method === 'GET') {
-      if (role !== 'modeler') return json(res, 403, { ok: false, error: '仅 Master 可管理 A2A token' });
+      if (!teamView.caps.manageTokens && teamView.team.experts?.host !== role) return json(res, 403, { ok: false, error: 'A2A token 管理不可用（legacy 下仅 modeler；equal 下 captain）' });
       const tokens = a2aTokens();
       return json(res, 200, { ok: true, roles: Object.keys(tokens), masked: maskedA2ATokens(tokens), path: path.join(local, 'a2a-tokens.json') });
     }
     if (p === '/api/a2a/tokens/rotate' && req.method === 'POST') {
-      if (role !== 'modeler') return json(res, 403, { ok: false, error: '仅 Master 可轮换 A2A token' });
+      if (!teamView.caps.manageTokens && teamView.team.experts?.host !== role) return json(res, 403, { ok: false, error: 'A2A token 轮换不可用（legacy 下仅 modeler；equal 下 captain）' });
       const b = await readBody(req);
       const tokenRole = String(b.role || '');
-      if (!VALID_ROLES.includes(tokenRole)) return json(res, 400, { ok: false, error: '非法 role: ' + tokenRole });
+      if (!A2A_ROLES.includes(tokenRole)) return json(res, 400, { ok: false, error: '非法 role: ' + tokenRole });
+      if (tokenRole === role) {
+        const next = randomBytes(32).toString('base64url');
+        writeLocalA2AToken(next);
+        a2aSuppressPublish = false;
+        try { unlinkSync(a2aRevokedFile); } catch {}
+        const published = await publishLocalTokenHash(next);
+        await restartA2A();
+        return json(res, 200, {
+          ok: true, action: 'rotate', mode: 'device', role, path: localTokenFile(),
+          published, restartRequired: true,
+          note: '已轮换本设备 token 并发布哈希；其他端随 members.json 同步后生效',
+        });
+      }
       const tokens = a2aTokens();
       tokens[tokenRole] = randomBytes(24).toString('base64url');
       writeA2ATokens(tokens);
@@ -1640,10 +3444,24 @@ export function apply(ctx, config = {}) {
       });
     }
     if (p === '/api/a2a/tokens/revoke' && req.method === 'POST') {
-      if (role !== 'modeler') return json(res, 403, { ok: false, error: '仅 Master 可吊销 A2A token' });
+      if (!teamView.caps.manageTokens && teamView.team.experts?.host !== role) return json(res, 403, { ok: false, error: 'A2A token 吊销不可用（legacy 下仅 modeler；equal 下 captain）' });
       const b = await readBody(req);
       const tokenRole = String(b.role || '');
-      if (!VALID_ROLES.includes(tokenRole)) return json(res, 400, { ok: false, error: '非法 role: ' + tokenRole });
+      if (!A2A_ROLES.includes(tokenRole)) return json(res, 400, { ok: false, error: '非法 role: ' + tokenRole });
+      if (tokenRole === role) {
+        const next = randomBytes(32).toString('base64url');
+        writeLocalA2AToken(next);
+        await ensureMembersCore().catch(() => null);
+        a2aSuppressPublish = true;
+        try { writeFileSync(a2aRevokedFile, JSON.stringify({ role, revokedAt: new Date().toISOString() }) + '\n'); } catch {}
+        const cleared = clearLocalTokenHash();
+        await restartA2A();
+        return json(res, 200, {
+          ok: true, action: 'revoke', mode: 'device', role, path: localTokenFile(),
+          cleared, restartRequired: true,
+          note: '已吊销本设备对外 token（members.json 哈希已清除）；其他端随 members.json 同步后拒绝本机消息',
+        });
+      }
       const tokens = a2aTokens();
       delete tokens[tokenRole];
       writeA2ATokens(tokens);
@@ -1659,11 +3477,11 @@ export function apply(ctx, config = {}) {
       if (b.__badEncoding) return json(res, 400, { ok: false, error: '请求内容编码损坏（非 UTF-8），已拒绝' });
       if (b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
       const to = String(b.to || '').trim();
-      if (!['modeler', 'coder', 'writer', 'all'].includes(to)) {
-        return json(res, 400, { ok: false, error: `非法收件方: ${to}（modeler|coder|writer|all）` });
+      if (!A2A_ROLES.includes(to) && to !== 'all') {
+        return json(res, 400, { ok: false, error: `非法收件方: ${to}（${A2A_ROLES.join('|')}|all）` });
       }
-      if (role !== 'modeler' && to !== 'modeler') {
-        return json(res, 403, { ok: false, error: 'Slave 端只能向 Modeler 发送消息' });
+      if (!teamView.caps.sendAnyPeer && to !== 'modeler') {
+        return json(res, 403, { ok: false, error: 'legacy 下仅 modeler 可向任意端发送消息' });
       }
       const kind = String(b.kind || 'info');
       if (!['ping', 'query', 'reply', 'task-handoff', 'stop', 'error', 'ruling', 'info'].includes(kind)) {
@@ -1701,7 +3519,7 @@ export function apply(ctx, config = {}) {
         gitSync('poll').catch(() => {});
       }
       return json(res, 200, {
-        ok: true, cards: loadCards(), git: gitInfo(),
+        ok: true, cards: await cardsWithStage(), git: gitInfo(),
         sync: { ...syncState, running: !!syncInFlight },
         syncIntervalSec: syncCfg.intervalSec, ts: new Date().toISOString(),
       });
@@ -1710,7 +3528,7 @@ export function apply(ctx, config = {}) {
       try { await gitSync('manual'); } catch {}
       return json(res, 200, {
         ok: syncState.ok === true, sync: { ...syncState, running: false },
-        cards: loadCards(), git: gitInfo(), ts: new Date().toISOString(),
+        cards: await cardsWithStage(), git: gitInfo(), ts: new Date().toISOString(),
       });
     }
 
@@ -1732,9 +3550,9 @@ export function apply(ctx, config = {}) {
       const b = await readBody(req);
       if (b.__badEncoding) return json(res, 400, { ok: false, error: '请求内容编码损坏（非 UTF-8），已拒绝' });
       const to = String(b.to || '').trim();
-      if (!['modeler', 'coder', 'writer', 'all'].includes(to)) return json(res, 400, { ok: false, error: `非法收件方: ${to}（modeler|coder|writer|all）` });
-      // 权限：Master 可对任意端；Slave 只能对 Modeler
-      if (role !== 'modeler' && to !== 'modeler') return json(res, 403, { ok: false, error: 'Slave 端只能向 Modeler 发送消息' });
+      if (!['modeler', 'coder', 'writer', 'guide', 'reviewer', 'all'].includes(to)) return json(res, 400, { ok: false, error: `非法收件方: ${to}（modeler|coder|writer|guide|reviewer|all）` });
+      // 权限：legacy 下 modeler 可对任意端；equal 下全员可对任意端
+      if (!teamView.caps.sendAnyPeer && to !== 'modeler') return json(res, 403, { ok: false, error: 'legacy 下仅 modeler 可向任意端发送消息' });
       try {
         const rec = createNotice(b);
         return json(res, 200, { ok: true, id: rec.id });
@@ -1749,7 +3567,7 @@ export function apply(ctx, config = {}) {
       const fp = path.join(NOTICES_DIR(), id + '.md');
       if (!existsSync(fp)) return json(res, 404, { ok: false, error: `消息不存在: ${id}` });
       const rec = parseNoticeFile(fp);
-      if (rec && rec.to !== role && rec.to !== 'all' && role !== 'modeler') return json(res, 403, { ok: false, error: '仅收件方可回执' });
+      if (rec && rec.to !== role && rec.to !== 'all' && !teamView.caps.changeAnyCard) return json(res, 403, { ok: false, error: '仅收件方或 captain 可回执' });
       let t = readFileSync(fp, 'utf8');
       t = t.replace(/^status: .*$/m, 'status: acked');
       if (!/^ackedAt: /m.test(t)) t = t.replace(/^(status: .*)$/m, (line0) => line0 + '\nackedAt: ' + new Date().toISOString() + '\nackedBy: ' + role);
@@ -1790,7 +3608,7 @@ export function apply(ctx, config = {}) {
             const now = new Date();
             const pad = (n) => String(n).padStart(2, '0');
             const nid = 'N-' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds()) + '-' + Math.random().toString(36).slice(2, 4);
-            const rec = { id: nid, from: role, to: 'modeler', kind: 'info', urgency: 'normal', scope: '', status: 'pending', at: now.toISOString() };
+            const rec = { id: nid, from: role, to: teamView.team.captain, kind: 'info', urgency: 'normal', scope: '', status: 'pending', at: now.toISOString() };
             const text = '---\n' + Object.entries(rec).map(([k, v]) => `${k}: ${v}`).join('\n') + '\n---\n## 正文\nReviewer 审核（' + dim + '）完成：报告 ' + r.reportPath + '（耗时 ' + r.elapsedS + 's，估算 ¥' + r.estFee + '）\n';
             writeFileSync(path.join(dir, nid + '.md'), text);
             auditState.result = { ...r, jobId: job.id, notice: nid };
@@ -1805,7 +3623,7 @@ export function apply(ctx, config = {}) {
 
     // ---- v1.6：Guide（指导者）----
     if (p === '/api/guide' && req.method === 'POST') {
-      if (role !== 'modeler') return json(res, 403, { ok: false, error: '仅 Master 可发起 Guide 指导（控制专家模型成本）' });
+      if (!teamView.caps.requestGuide) return json(res, 403, { ok: false, error: '发起 Guide 不可用（legacy 下仅 modeler；equal 模式全员可用）' });
       const b = await readBody(req);
       if (b.__badEncoding) return json(res, 400, { ok: false, error: '请求内容编码损坏（非 UTF-8）', rawLen: b.rawLen, rawHead: b.rawHead });
       if (b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败', rawLen: b.rawLen, rawHead: b.rawHead });
@@ -1832,7 +3650,7 @@ export function apply(ctx, config = {}) {
         if (r && r.ok && r.reportPath) {
           try {
             const rec = createNotice({
-              to: 'modeler',
+              to: teamView.team.captain,
               kind: 'info',
               urgency: 'normal',
               scope: '',
@@ -1874,6 +3692,7 @@ export function apply(ctx, config = {}) {
     if (p === '/api/audit/config' && req.method === 'PUT') {
       try {
         const b = await readBody(req);
+        if (b.maxFeeCny !== undefined && !teamView.caps.manageExperts) return json(res, 403, { ok: false, error: '只有 captain/deputy 可修改专家预算阈值' });
         const mmcasHome = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
         const dshHome = process.env.DSH_HOME || path.join(mmcasHome, 'dsh-home');
         const credPath = path.join(dshHome, '.credentials.yaml');
@@ -1916,6 +3735,7 @@ export function apply(ctx, config = {}) {
     if (p === '/api/guide/config' && req.method === 'PUT') {
       try {
         const b = await readBody(req);
+        if (b.maxFeeCny !== undefined && !teamView.caps.manageExperts) return json(res, 403, { ok: false, error: '只有 captain/deputy 可修改专家预算阈值' });
         const mmcasHome = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
         const dshHome = process.env.DSH_HOME || path.join(mmcasHome, 'dsh-home');
         const credPath = path.join(dshHome, '.credentials.yaml');
@@ -1943,30 +3763,33 @@ export function apply(ctx, config = {}) {
       }
     }
 
-    // ---- v1.2：回程卡（coder/writer → modeler 受限建卡通道，T3.3） ----
+    // ---- v1.2：回程卡（问题卡；legacy 下 coder/writer → modeler，equal 下任意角色） ----
     if (p === '/api/backcard' && req.method === 'POST') {
-      if (!['coder', 'writer'].includes(role)) return json(res, 403, { ok: false, error: '回程卡仅 coder/writer 端可创建' });
+      if (!teamView.caps.backCard) return json(res, 403, { ok: false, error: '回程卡不可用（legacy 下仅 coder/writer；equal 模式全员可用）' });
       const b = await readBody(req);
       if (b.__badEncoding) return json(res, 400, { ok: false, error: '请求内容编码损坏（非 UTF-8），已拒绝' });
+      if (b.owner && teamView.team.permissions.mode !== 'equal') {
+        return json(res, 400, { ok: false, error: 'legacy 回程卡不接受 owner（固定 captain/modeler）' });
+      }
       const title = String(b.title || '').trim();
       const desc = String(b.desc || '').trim();
       const evidence = String(b.evidence || '').trim();
+      const owner = String(b.owner || teamView.team.captain);
+      if (!VALID_ROLES.includes(owner)) return json(res, 400, { ok: false, error: `非法 owner: ${owner}` });
       if (!title) return json(res, 400, { ok: false, error: 'title 必填' });
       mkdirSync(tasksDir(), { recursive: true });
       const cards = loadCards();
-      const nums = cards.map((c) => parseInt(c.id.replace(/\D/g, ''), 10) || 0);
-      const id = `T-${String((nums.length ? Math.max(...nums) : 0) + 1).padStart(3, '0')}`;
+      const id = nextId(cards, role);
       const today = new Date().toISOString().slice(0, 10);
-      const card = `---\nid: ${id}\ntitle: ${title}\nstatus: todo\nowner: modeler\npriority: P1\ncreated: ${today}\nupdated: ${today}\ndeps: []\norigin: ${role}\n---\n## 问题描述\n${desc || title}\n\n## 证据引用\n${evidence || '（待补充）'}\n\n## 进度记录\n\n## 批注\n`;
+      const card = `---\nid: ${id}\ntitle: ${title}\nstatus: todo\nspec: v5\nowner: ${owner}\ncreatedBy: ${role}\npriority: P1\ncreated: ${today}\nupdated: ${today}\ndeps: []\norigin: ${role}\n---\n## 问题描述\n${desc || title}\n\n## 证据引用\n${evidence || '（待补充）'}\n\n## 进度记录\n\n## 批注\n`;
       writeFileSync(cardFile(id), card);
       return json(res, 200, { ok: true, id });
     }
 
-    if (p === '/api/tasks' && req.method === 'GET') return json(res, 200, { cards: loadCards() });
+    if (p === '/api/tasks' && req.method === 'GET') return json(res, 200, { cards: await cardsWithStage() });
 
     if (p === '/api/tasks' && req.method === 'POST') {
-      // 发布纪律：仅 Master（modeler）可创建任务卡
-      if (role !== 'modeler') return json(res, 403, { ok: false, error: '创建任务卡仅 Master（modeler）可用' });
+      if (!teamView.caps.createCard) return json(res, 403, { ok: false, error: '创建任务卡不可用（legacy 下仅 modeler；equal 模式全员可用）' });
       const b = await readBody(req);
       if (b.__badEncoding) return json(res, 400, { ok: false, error: '请求内容编码损坏（非 UTF-8），已拒绝' });
       const title = String(b.title || '').trim();
@@ -1983,11 +3806,70 @@ export function apply(ctx, config = {}) {
         if (!cards.some((c) => c.id === d)) return json(res, 400, { ok: false, error: `依赖不存在: ${d}` });
       }
       const nums = cards.map((c) => parseInt(c.id.replace(/\D/g, ''), 10) || 0);
-      const id = `T-${String((nums.length ? Math.max(...nums) : 0) + 1).padStart(3, '0')}`;
+      const id = nextId(cards, role);
       const today = new Date().toISOString().slice(0, 10);
-      const card = `---\nid: ${id}\ntitle: ${title}\nstatus: todo\nowner: ${owner}\npriority: ${priority}\ncreated: ${today}\nupdated: ${today}\ndeps: [${deps.join(', ')}]\n---\n## 目标\n${desc || title}\n\n## 产出物\n- [ ]\n\n## 进度记录\n\n## 批注\n`;
+      const card = `---\nid: ${id}\ntitle: ${title}\nstatus: todo\nspec: v5\nowner: ${owner}\ncreatedBy: ${role}\npriority: ${priority}\ncreated: ${today}\nupdated: ${today}\ndeps: [${deps.join(', ')}]\n---\n## 目标\n${desc || title}\n\n## 产出物\n- [ ]\n\n## 进度记录\n\n## 批注\n`;
       writeFileSync(cardFile(id), card);
       return json(res, 200, { ok: true, id });
+    }
+
+    if (p === '/api/tasks/report' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const id = String(b.id || '').trim();
+      const state = String(b.state || '').trim();
+      if (!id) return json(res, 400, { ok: false, error: 'id 必填' });
+      if (!['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped', 'answer'].includes(state)) {
+        return json(res, 400, { ok: false, error: `非法 state: ${state}` });
+      }
+      const cli = taskcardCli();
+      if (!cli) return json(res, 500, { ok: false, error: '未找到 taskcard.mjs' });
+      const args = [cli, 'report', tasksDir(), id, '--as', role, '--state', state];
+      if (b.question !== undefined && String(b.question).trim()) args.push('--question', String(b.question).trim());
+      if (b.evidence !== undefined && String(b.evidence).trim()) args.push('--evidence', String(b.evidence).trim());
+      if (b.note !== undefined && String(b.note).trim()) args.push('--note', String(b.note).trim());
+      const result = spawnSync(process.execPath, args, { cwd: ws, encoding: 'utf8', windowsHide: true, timeout: 15000 });
+      const output = String(result.stdout || '').trim();
+      if (result.status !== 0) {
+        return json(res, 400, { ok: false, error: String(result.stderr || output || result.error || '报告失败').trim().slice(0, 300) });
+      }
+      return json(res, 200, { ok: true, out: output });
+    }
+
+    if (p === '/api/tasks/handoff' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const all = loadCards();
+      const card = all.find((c) => c.id === b.id);
+      if (!card) return json(res, 404, { ok: false, error: `未找到任务卡: ${b.id}` });
+      if (!(teamView.caps.changeAnyCard || card.owner === role)) {
+        return json(res, 403, { ok: false, error: `仅 ${card.owner} 或 captain 可转交 ${b.id}（本端角色 ${role}）` });
+      }
+      if (card.status === 'done') return json(res, 400, { ok: false, error: '已完成卡不能转交' });
+      const to = String(b.to || '').trim();
+      if (!VALID_ROLES.includes(to)) return json(res, 400, { ok: false, error: `非法 owner: ${to}` });
+      if (to === card.owner) return json(res, 400, { ok: false, error: `任务卡已属于 ${to}` });
+      const reason = String(b.reason || '').trim();
+      let text = readFileSync(cardFile(card.id), 'utf8');
+      text = text.replace(/^owner: .*$/m, `owner: ${to}`).replace(/^updated: .*$/m, `updated: ${new Date().toISOString().slice(0, 10)}`);
+      text = appendHandoffLine(text, role, to, reason);
+      writeFileSync(cardFile(card.id), text);
+      let notice = null;
+      if (teamView.caps.sendAnyPeer || to === 'modeler') {
+        try {
+          notice = await sendA2AMessage({
+            to,
+            kind: 'task-handoff',
+            urgency: 'normal',
+            scope: card.id,
+            body: `${card.id} 由 ${role} 转交给 ${to}${reason ? `：${reason}` : ''}。请读取任务卡并确认。`,
+            ttl: 3600,
+          });
+        } catch (error) {
+          notice = { ok: false, error: String(error.message || error) };
+        }
+      }
+      return json(res, 200, { ok: true, id: card.id, owner: to, notice });
     }
 
     if (p === '/api/tasks' && req.method === 'PUT') {
@@ -1995,9 +3877,9 @@ export function apply(ctx, config = {}) {
       const all = loadCards();
       const card = all.find((c) => c.id === b.id);
       if (!card) return json(res, 404, { ok: false, error: `未找到任务卡: ${b.id}` });
-      // 单写者纪律：仅 owner 角色或 Master 可改卡（端点拒绝，不只是 UI 隐藏）
-      if (role !== 'modeler' && card.owner !== role) {
-        return json(res, 403, { ok: false, error: `仅 ${card.owner} 或 Master 可修改 ${b.id}（本端角色 ${role}）` });
+      // 单写者纪律：owner 或 captain 可改卡（端点拒绝，不只是 UI 隐藏）
+      if (!(teamView.caps.changeAnyCard || card.owner === role)) {
+        return json(res, 403, { ok: false, error: `仅 ${card.owner} 或 captain 可修改 ${b.id}（本端角色 ${role}）` });
       }
       let text = readFileSync(cardFile(b.id), 'utf8');
       let transitionWarning = '';
@@ -2015,6 +3897,7 @@ export function apply(ctx, config = {}) {
       }
       if (b.title !== undefined) text = text.replace(/^title: .*$/m, `title: ${String(b.title).trim()}`);
       if (b.owner !== undefined) {
+        if (!teamView.caps.changeAnyCard) return json(res, 403, { ok: false, error: '只有 captain 可改 owner' });
         if (!VALID_ROLES.includes(b.owner)) return json(res, 400, { ok: false, error: `非法 owner: ${b.owner}` });
         text = text.replace(/^owner: .*$/m, `owner: ${b.owner}`);
       }
@@ -2043,8 +3926,8 @@ export function apply(ctx, config = {}) {
       const all = loadCards();
       const card = all.find((c) => c.id === b.id);
       if (!card) return json(res, 404, { ok: false, error: `未找到任务卡: ${b.id}` });
-      if (role !== 'modeler' && card.owner !== role) {
-        return json(res, 403, { ok: false, error: `仅 ${card.owner} 或 Master 可删除 ${b.id}（本端角色 ${role}）` });
+      if (!(teamView.caps.changeAnyCard || card.owner === role)) {
+        return json(res, 403, { ok: false, error: `仅 ${card.owner} 或 captain 可删除 ${b.id}（本端角色 ${role}）` });
       }
       // 被依赖防护：删除会让下游卡永久等待（DAG 死锁）
       const dependents = all.filter((c) => c.id !== b.id && parseDepsOf(c).includes(b.id));
@@ -2055,26 +3938,385 @@ export function apply(ctx, config = {}) {
       return json(res, 200, { ok: true, deletedDependents: dependents.length });
     }
 
+    if (p === '/api/members' && req.method === 'GET') {
+      const core = await ensureMembersCore().catch(() => null);
+      if (!core) return json(res, 500, { ok: false, error: 'members 模块不可用' });
+      const info = core.readMembers(ws);
+      const device = os.hostname();
+      return json(res, 200, {
+        ok: true,
+        roster: info.roster,
+        file: info.file,
+        exists: info.exists,
+        error: info.error || null,
+        device,
+        doctor: core.membersDoctor(teamView.team, info.roster, { device }),
+      });
+    }
+    if (p === '/api/invites' && req.method === 'GET') {
+      const core = await ensureInvitesCore().catch(() => null);
+      if (!core) return json(res, 500, { ok: false, error: 'invites 模块不可用' });
+      const info = core.readInvites(ws);
+      return json(res, 200, {
+        ok: true,
+        invites: info.invites.invites.map(({ codeHash, ...rest }) => rest),
+        exists: info.exists,
+        error: info.error || null,
+        doctor: core.invitesDoctor(info.invites),
+      });
+    }
+    if (p === '/api/invites' && req.method === 'POST') {
+      const core = await ensureInvitesCore().catch(() => null);
+      if (!core) return json(res, 500, { ok: false, error: 'invites 模块不可用' });
+      const canInvite = teamView.caps.captain || teamView.caps.deputy || role === 'modeler';
+      if (!canInvite) return json(res, 403, { ok: false, error: '仅 captain/deputy 可生成邀请' });
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const captain = b.captain === true;
+      if (captain && !teamView.caps.captain) return json(res, 403, { ok: false, error: '仅当前 captain 可邀请 captain' });
+      if (captain && b.confirmCaptain !== true) return json(res, 400, { ok: false, error: '邀请 captain 需要显式确认（confirmCaptain=true）' });
+      const info = core.readInvites(ws);
+      const result = core.createInvite(info.invites, {
+        role: b.role,
+        captain,
+        allowCaptain: teamView.caps.captain,
+        ttlHours: b.ttlHours,
+        createdBy: role,
+        person: b.person,
+      });
+      if (!result.ok) return json(res, 400, { ok: false, error: result.error });
+      try {
+        core.writeInvites(ws, result.invites);
+      } catch (error) {
+        return json(res, 500, { ok: false, error: String(error.message || error) });
+      }
+      return json(res, 200, {
+        ok: true,
+        invite: { ...result.invite, codeHash: undefined },
+        token: result.token,
+        bundle: core.inviteBundle(result.invite, result.token, teamView.team),
+        doctor: core.invitesDoctor(result.invites),
+      });
+    }
+    if (p === '/api/members/claim' && req.method === 'POST') {
+      const core = await ensureMembersCore().catch(() => null);
+      if (!core) return json(res, 500, { ok: false, error: 'members 模块不可用' });
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const device = String(b.device || os.hostname()).trim();
+      const info = core.readMembers(ws);
+      if (String(b.token || '').trim()) {
+        const invites = await ensureInvitesCore().catch(() => null);
+        if (!invites) return json(res, 500, { ok: false, error: 'invites 模块不可用' });
+        const inviteInfo = invites.readInvites(ws);
+        const invited = invites.claimInvite({
+          invites: inviteInfo.invites,
+          roster: info.roster,
+          token: b.token,
+          device,
+          person: b.person,
+          force: b.force === true,
+          confirmCaptain: b.confirmCaptain === true,
+        });
+        if (!invited.ok) return json(res, invited.conflict ? 409 : 400, { ok: false, error: invited.error, conflict: !!invited.conflict });
+        try {
+          core.writeMembers(ws, invited.roster);
+          invites.writeInvites(ws, invited.invites);
+        } catch (error) {
+          return json(res, 500, { ok: false, error: String(error.message || error) });
+        }
+        return json(res, 200, {
+          ok: true,
+          member: invited.member,
+          roster: invited.roster,
+          invite: { ...invited.invite, codeHash: undefined },
+          doctor: core.membersDoctor(teamView.team, invited.roster, { device }),
+        });
+      }
+      const result = core.claimMember(info.roster, {
+        device,
+        person: b.person,
+        role: b.role,
+        captain: b.captain === true,
+        confirmCaptain: b.confirmCaptain === true,
+        force: b.force === true,
+        publicKey: b.publicKey,
+      });
+      if (!result.ok) return json(res, result.conflict ? 409 : 400, { ok: false, error: result.error, conflict: !!result.conflict });
+      try {
+        core.writeMembers(ws, result.roster);
+      } catch (error) {
+        return json(res, 500, { ok: false, error: String(error.message || error) });
+      }
+      return json(res, 200, {
+        ok: true,
+        member: result.member,
+        roster: result.roster,
+        doctor: core.membersDoctor(teamView.team, result.roster, { device }),
+      });
+    }
+    if (p === '/api/transport/doctor' && req.method === 'GET') {
+      const core = await ensureTeamCore().catch(() => null);
+      if (!core || typeof core.transportDoctor !== 'function') return json(res, 500, { ok: false, error: 'transport 模块不可用' });
+      let lastExportAt = '';
+      try { lastExportAt = JSON.parse(readFileSync(path.join(local, role, 'relay-backup.json'), 'utf8')).at || ''; } catch {}
+      const relayInfo = typeof core.relayConfig === 'function' ? core.relayConfig(teamView.team) : { enabled: false };
+      const relayProbe = relayInfo.enabled && typeof core.probeRelay === 'function'
+        ? core.probeRelay({ gitBin: syncCfg.gitBin, url: relayInfo.url, branch: syncCfg.branch })
+        : null;
+      return json(res, 200, core.transportDoctor(teamView.team, { a2a: a2aState.running, strict: teamView.exists === true, lastExportAt, relayProbe }));
+    }
+    if (p === '/api/transport/recommend' && req.method === 'POST') {
+      const core = await ensureTeamCore().catch(() => null);
+      if (!core || typeof core.recommendTransport !== 'function') return json(res, 500, { ok: false, error: 'transport 模块不可用' });
+      const b = await readBody(req);
+      return json(res, 200, {
+        ok: true,
+        profile: core.recommendTransport({
+          repo: b.repo !== undefined ? String(b.repo) : teamView.team.repo,
+          tailscale: b.tailscale !== undefined ? b.tailscale === true : !!(teamView.team.tailscale && teamView.team.tailscale.enabled),
+          relay: b.relay !== undefined ? String(b.relay) : ((teamView.team.transport || {}).relay || {}).url,
+        }),
+      });
+    }
+    if (p === '/api/roles' && req.method === 'GET') {
+      const home = auditDshHome();
+      const patchFile = path.join(home, 'profiles', 'web', 'cordis.patch.yml');
+      let patch = '';
+      try { patch = readFileSync(patchFile, 'utf8'); } catch {}
+      const presets = [...patch.matchAll(/- id: preset-(modeler|coder|writer)\b/g)].map((match) => match[1]);
+      let activeRole = role;
+      try { activeRole = JSON.parse(readFileSync(path.join(home, 'mmcas-active-role.json'), 'utf8')).role || role; } catch {}
+      let versions = {};
+      try { versions = JSON.parse(readFileSync(path.join(home, 'mmcas-role-versions.json'), 'utf8')).roles || {}; } catch {}
+      return json(res, 200, {
+        ok: true,
+        currentRole: role,
+        activeRole,
+        presets: [...new Set(presets)],
+        available: ['modeler', 'coder', 'writer'],
+        canSwitch: new Set(presets).size >= 3,
+        dshHome: home,
+        versions,
+        note: '切换角色需新建会话并重启 dsh/MMCAS；已有非空会话不会原地换 composition。',
+      });
+    }
+    if (p === '/api/roles/switch' && req.method === 'POST') {
+      const core = await ensureRoleSwitchCore().catch(() => null);
+      if (!core || typeof core.switchRole !== 'function') return json(res, 500, { ok: false, error: 'switch-role 模块不可用' });
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const nextRole = String(b.role || '').trim();
+      if (!['modeler', 'coder', 'writer'].includes(nextRole)) return json(res, 400, { ok: false, error: `非法 role: ${nextRole}` });
+      const members = await ensureMembersCore().catch(() => null);
+      const device = os.hostname();
+      let membersUpdated = false;
+      if (members) {
+        const info = members.readMembers(ws);
+        const roleOwner = info.roster.members.find((member) => member.role === nextRole);
+        if (roleOwner && roleOwner.device !== device && b.force !== true) {
+          return json(res, 409, { ok: false, conflict: true, error: `角色 ${nextRole} 已被 ${roleOwner.device} 认领（需要 force）` });
+        }
+        if (info.roster.members.length || b.claim !== false) {
+          const claimed = members.claimMember(info.roster, { device, role: nextRole, person: b.person || '', force: b.force === true });
+          if (!claimed.ok) return json(res, claimed.conflict ? 409 : 400, { ok: false, error: claimed.error, conflict: !!claimed.conflict });
+          try { members.writeMembers(ws, claimed.roster); membersUpdated = true; } catch {}
+        }
+      }
+      const home = auditDshHome();
+      const profiles = ['web'];
+      if (existsSync(path.join(home, 'profiles', 'desktop', 'cordis.patch.yml'))) profiles.push('desktop');
+      const roleModel = String((teamView.team.roleModels || {})[nextRole] || '');
+      const result = core.switchRole({ home, role: nextRole, profiles, roleModel });
+      if (!result.ok) return json(res, 400, { ok: false, error: (result.errors || result.profiles?.filter((p) => !p.ok).map((p) => p.error) || []).join('; ') });
+      return json(res, 200, { ok: true, ...result, membersUpdated, device, note: result.note });
+    }
+    if (p === '/api/relay/backup' && req.method === 'POST') {
+      if (!(teamView.caps.captain || teamView.caps.deputy)) return json(res, 403, { ok: false, error: '仅 captain/deputy 可导出 relay 备份' });
+      const core = await ensureRelayCore().catch(() => null);
+      if (!core || typeof core.createGitBundle !== 'function') return json(res, 500, { ok: false, error: 'relay 模块不可用' });
+      const outDir = path.join(local, role, 'relay-backups');
+      const result = core.createGitBundle({ workspace: ws, outDir, gitBin: syncCfg.gitBin });
+      if (!result.ok) return json(res, 500, { ok: false, error: result.error });
+      try {
+        writeFileSync(path.join(local, role, 'relay-backup.json'), JSON.stringify({ ...result, at: new Date().toISOString() }, null, 2) + '\n');
+      } catch {}
+      return json(res, 200, { ok: true, file: result.file, bytes: result.bytes });
+    }
+    if (p === '/api/relay/status' && req.method === 'GET') {
+      const core = await ensureRelayCore().catch(() => null);
+      const info = core ? core.relayConfig(teamView.team || {}) : { enabled: false };
+      let backup = null;
+      try { backup = JSON.parse(readFileSync(path.join(local, role, 'relay-backup.json'), 'utf8')); } catch {}
+      const maxAgeHours = Math.max(1, Number(teamView.team?.transport?.backupMaxAgeHours) || 24);
+      const backupFresh = !!(backup && backup.at && Date.now() - Date.parse(backup.at) <= maxAgeHours * 3600 * 1000);
+      return json(res, 200, { ok: true, relay: info, backup, backupFresh, backupMaxAgeHours: maxAgeHours, remote: info.enabled ? info.remote : '' });
+    }
+    if (p === '/api/attention/status' && req.method === 'GET') {
+      const store = readAttentionDelivered();
+      return json(res, 200, { ok: true, delivered: Object.keys(store.delivered).length });
+    }
+    if (p === '/api/attention/scan' && req.method === 'POST') {
+      const result = await scanAttention();
+      return json(res, 200, { ok: true, ...result });
+    }
+    if (p === '/api/remote/status' && req.method === 'GET') {
+      return json(res, 200, { ok: true, ...remoteSummary() });
+    }
+    if (p === '/api/remote/request' && req.method === 'POST') {
+      if (!teamView.caps.remoteControl) return json(res, 403, { ok: false, error: '远程控制不可用（legacy 下仅 modeler；equal 模式全员可用）' });
+      const b = await readBody(req);
+      const target = String(b.target || '').trim();
+      if (!VALID_ROLES.includes(target) || target === role) return json(res, 400, { ok: false, error: `非法目标: ${target}` });
+      const minutes = Math.min(Math.max(Number(b.minutes) || 15, 1), 60);
+      const id = 'RR-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+      const token = randomUUID();
+      const requests = readRemoteList(REMOTE_REQUESTS);
+      requests.push({
+        id,
+        direction: 'out',
+        requester: role,
+        target,
+        reason: String(b.reason || ''),
+        minutes,
+        token,
+        at: new Date().toISOString(),
+        status: 'pending',
+      });
+      writeRemoteList(REMOTE_REQUESTS, requests);
+      const result = await sendA2AMessage({
+        to: target,
+        kind: 'query',
+        urgency: 'normal',
+        scope: 'remote',
+        body: JSON.stringify({ type: 'remote-request', requestId: id, requester: role, reason: String(b.reason || ''), minutes, token }),
+      });
+      if (!result.ok || result.mode === 'notice') {
+        writeRemoteList(REMOTE_REQUESTS, readRemoteList(REMOTE_REQUESTS).map((item) => (item.id === id ? { ...item, status: 'unreachable' } : item)));
+        return json(res, 503, { ok: false, error: `A2A 不可达，远程控制请求未送达（${result.error || result.mode || ''}）` });
+      }
+      return json(res, 200, { ok: true, id, target, minutes, mode: result.mode });
+    }
+    if (p === '/api/remote/approve' && req.method === 'POST') {
+      const b = await readBody(req);
+      const id = String(b.id || '');
+      const requests = readRemoteList(REMOTE_REQUESTS);
+      const request = requests.find((item) => item.id === id && item.direction === 'in' && item.status === 'pending');
+      if (!request) return json(res, 404, { ok: false, error: '未找到待批准的远程控制请求' });
+      const minutes = Math.min(Math.max(Number(b.minutes) || request.minutes || 15, 1), 60);
+      const expiresAt = new Date(Date.now() + minutes * 60000).toISOString();
+      const leases = readRemoteList(REMOTE_LEASES);
+      leases.push({
+        direction: 'in',
+        requester: request.requester,
+        target: role,
+        token: request.token,
+        expiresAt,
+        requestId: id,
+        at: new Date().toISOString(),
+      });
+      writeRemoteList(REMOTE_LEASES, leases);
+      writeRemoteList(REMOTE_REQUESTS, requests.map((item) => (item.id === id ? { ...item, status: 'approved' } : item)));
+      await sendA2AMessage({
+        to: request.requester,
+        kind: 'reply',
+        urgency: 'normal',
+        scope: 'remote',
+        body: JSON.stringify({ type: 'remote-lease', requestId: id, token: request.token, expiresAt, target: role }),
+      });
+      return json(res, 200, { ok: true, id, expiresAt, minutes });
+    }
+    if (p === '/api/remote/deny' && req.method === 'POST') {
+      const b = await readBody(req);
+      const id = String(b.id || '');
+      const requests = readRemoteList(REMOTE_REQUESTS);
+      const request = requests.find((item) => item.id === id && item.direction === 'in' && item.status === 'pending');
+      if (!request) return json(res, 404, { ok: false, error: '未找到待处理的远程控制请求' });
+      writeRemoteList(REMOTE_REQUESTS, requests.map((item) => (item.id === id ? { ...item, status: 'denied' } : item)));
+      await sendA2AMessage({
+        to: request.requester,
+        kind: 'reply',
+        urgency: 'normal',
+        scope: 'remote',
+        body: JSON.stringify({ type: 'remote-deny', requestId: id, target: role }),
+      });
+      return json(res, 200, { ok: true, id });
+    }
+
     if (p === '/api/exec' && req.method === 'POST') {
       const b = await readBody(req);
       return json(res, 200, execOnSlave(String(b.role || ''), String(b.cmd || ''), Number(b.timeoutSec || 30)));
     }
 
     // ---- 任务轮询器开关（自动接取 + 派发） ----
+    if (p === '/api/experts/status' && req.method === 'GET') {
+      await ensureExperts().catch(() => null);
+      await refreshTeamView().catch(() => {});
+      return json(res, 200, { ok: true, ...expertSummary() });
+    }
+    if (p === '/api/experts/scan' && req.method === 'POST') {
+      const result = await scanExperts();
+      return json(res, 200, { ok: true, ...result });
+    }
+    if (p === '/api/experts/run' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
+      const result = await runExpertJob({
+        mode: String(b.mode || ''),
+        dimension: String(b.dimension || ''),
+        cardId: String(b.cardId || ''),
+        note: String(b.note || ''),
+        trigger: String(b.trigger || 'manual'),
+        confirm: b.confirm === true,
+        allowOverBudget: teamView.caps.manageExperts === true,
+        readOnly: b.readOnly === true || b.permissionMode === 'read-only',
+      });
+      return json(res, 200, result);
+    }
+    if (p === '/api/outbox' && req.method === 'GET') {
+      await ensureOutbox().catch(() => null);
+      return json(res, 200, { ok: true, summary: outboxSummary(), items: outbox ? outbox.list().slice(-50) : [] });
+    }
+    if (p === '/api/outbox/retry' && req.method === 'POST') {
+      const b = await readBody(req);
+      await ensureOutbox().catch(() => null);
+      if (!outbox) return json(res, 503, { ok: false, error: 'outbox unavailable' });
+      const item = outbox.retry(String(b.id || ''));
+      if (!item) return json(res, 404, { ok: false, error: '未找到可重试条目' });
+      await drainOutbox();
+      return json(res, 200, { ok: true, item: outbox.get(item.id) });
+    }
+    if (p === '/api/outbox/drop' && req.method === 'POST') {
+      const b = await readBody(req);
+      await ensureOutbox().catch(() => null);
+      if (!outbox) return json(res, 503, { ok: false, error: 'outbox unavailable' });
+      const item = outbox.drop(String(b.id || ''), 'manual');
+      if (!item) return json(res, 404, { ok: false, error: '未找到条目' });
+      return json(res, 200, { ok: true, item });
+    }
     if (p === '/api/poller' && req.method === 'GET') {
       return json(res, 200, { ...poller, notified: [...notified] });
     }
     if (p === '/api/poller' && req.method === 'POST') {
       const b = await readBody(req);
-      if (typeof b.enabled === 'boolean') poller.enabled = b.enabled;
-      if (typeof b.autoClaim === 'boolean') poller.autoClaim = b.autoClaim;
+      if (typeof b.mode === 'string' && ['off', 'observe', 'notify', 'auto'].includes(b.mode)) poller.mode = b.mode;
+      if (typeof b.enabled === 'boolean') {
+        if (!b.enabled) poller.mode = 'off';
+        else if (poller.mode === 'off') poller.mode = b.autoClaim === false ? 'notify' : 'auto';
+      }
+      if (typeof b.autoClaim === 'boolean') {
+        poller.autoClaim = b.autoClaim;
+        if (poller.mode !== 'off') poller.mode = b.autoClaim ? 'auto' : 'notify';
+      }
+      poller.enabled = poller.mode !== 'off';
+      if (poller.mode !== 'off') poller.autoClaim = poller.mode === 'auto';
       if (b.intervalSec) poller.intervalSec = Math.min(Math.max(Number(b.intervalSec) || 120, 30), 600);
       if (b.claimStaleMin !== undefined) poller.claimStaleMin = Math.max(Number(b.claimStaleMin) || 0, 0);
       if (b.targetSessionId !== undefined) poller.targetSessionId = String(b.targetSessionId || '');
       savePoller();
       acquirePollerLock();   // v1.2：开关操作时重试获取锁（主实例退出后本实例可接管）
       applyPollerState();
-      return json(res, 200, { ok: true, enabled: poller.enabled, intervalSec: poller.intervalSec,
+      return json(res, 200, { ok: true, mode: poller.mode, enabled: poller.enabled, intervalSec: poller.intervalSec,
         autoClaim: poller.autoClaim, claimStaleMin: poller.claimStaleMin,
         targetSessionId: poller.targetSessionId });
     }
@@ -2104,7 +4346,7 @@ export function apply(ctx, config = {}) {
     }
     if (p === '/api/env-sync/prepare' && req.method === 'POST') {
       const b = await readBody(req);
-      if (role !== 'modeler') return json(res, 403, { ok: false, error: '仅 Master 可执行准备' });
+      if (teamView.team.permissions.mode !== 'equal' && role !== 'modeler') return json(res, 403, { ok: false, error: '环境准备不可用（legacy 下仅 modeler）' });
       const r = await prepareWheelhouse(String(b.id || ''));
       if (r.ok) {
         const tr = { id: String(b.id || ''), from: role, ip: r.ip, token: r.token, dir: r.dir, ts: new Date().toISOString() };
@@ -2124,23 +4366,64 @@ export function apply(ctx, config = {}) {
 
     res.writeHead(404);
     res.end('not found');
-  });
+  };
 
-  const dataPort = config.port || 3210;
-  server.on('error', (e) => {
-    if (ctx && ctx.logger) ctx.logger.warn('[mmcas-panel] 数据服务监听失败（可能另一实例已占用）:', e.code || e.message);
-  });
-  server.listen(dataPort, '127.0.0.1');
+  // Production mounts the management API on DSH's own Web Server:
+  //   web:      http://<dsh-host>:<port>/mmcas/api/*
+  //   desktop:  dsh-app://app/mmcas/api/*
+  // No second loopback port, no location.port derivation, no 19398 special case.
+  // A standalone listener remains only for tests and embedders that do not
+  // provide a webServer service; production never selects it.
+  let server = null;
+  function startStandaloneServer() {
+    if (server) return;
+    const dataPort = config.port || 3210;
+    server = createServer(handleManagementRequest);
+    server.on('error', (e) => {
+      if (ctx && ctx.logger) ctx.logger.warn('[mmcas-panel] standalone data service failed to listen:', e.code || e.message);
+    });
+    server.listen(dataPort, '127.0.0.1');
+  }
+  function mountManagementRoutes(webCtx) {
+    const webServer = webCtx && webCtx.webServer;
+    if (!webServer || typeof webServer.register !== 'function') {
+      startStandaloneServer();
+      return;
+    }
+    try {
+      const dispose = webServer.register({
+        kind: 'prefix',
+        path: '/mmcas',
+        handler: (req, res) => handleManagementRequest(req, res, { sameOrigin: true }),
+      });
+      if (typeof webCtx.effect === 'function') webCtx.effect(() => dispose);
+      else if (typeof webCtx.on === 'function') webCtx.on('dispose', dispose);
+    } catch (error) {
+      if (ctx && ctx.logger) ctx.logger.warn('[mmcas-panel] /mmcas route registration failed; falling back to standalone data service:', error && (error.message || error));
+      startStandaloneServer();
+    }
+  }
+  if (ctx && typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], (webCtx) => { mountManagementRoutes(webCtx); });
+  } else {
+    startStandaloneServer();
+  }
   startA2A().catch((err) => { a2aState.error = String(err.message || err).slice(0, 200); });
   if (ctx && typeof ctx.on === 'function') ctx.on('dispose', () => {
     if (syncTimer) clearInterval(syncTimer);
+    if (daemonHintTimer) clearInterval(daemonHintTimer);
+    if (fsWatcher) { try { fsWatcher.close(); } catch {} }
+    if (fsWatchTimer) clearTimeout(fsWatchTimer);
     if (pollerTimer) clearInterval(pollerTimer);
+    if (outboxTimer) clearInterval(outboxTimer);
+    if (attentionTimer) clearInterval(attentionTimer);
+    if (expertTimer) clearInterval(expertTimer);
     if (a2aTimer) clearInterval(a2aTimer);
     if (a2aServer) a2aServer.stop().catch(() => {});
     if (terminal.pty) { try { terminal.pty.kill(); } catch {} }
     if (terminal.proc) { try { terminal.proc.kill(); } catch {} }
     releasePollerLock();
-    server.close();
+    if (server) server.close();
   });
   return { collectState, gitSync };
 }

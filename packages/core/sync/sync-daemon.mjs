@@ -44,9 +44,10 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, openSync, closeSync, unlinkSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, openSync, closeSync, unlinkSync, statSync, watch } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { readTeamFile, relayConfig, relayRemotes } from '../team/relay.mjs';
 
 const HOME = os.homedir();
 const MMCAS_DIR = path.join(HOME, '.mmcas');
@@ -69,7 +70,7 @@ function loadConfig() {
     process.exit(2);
   }
   // 防御：Windows 用户手写配置常带反斜杠，统一归一为正斜杠
-  for (const k of ['repoDir', 'gitBin', 'logDir']) {
+  for (const k of ['repoDir', 'gitBin', 'logDir', 'mmcasHome']) {
     if (typeof cfg[k] === 'string') cfg[k] = cfg[k].replace(/\\/g, '/');
   }
   return {
@@ -81,6 +82,8 @@ function loadConfig() {
     pushMaxRetries: cfg.pushMaxRetries ?? 5,
     authorName: cfg.authorName || 'mmcas-agent',
     authorEmail: cfg.authorEmail || 'agent@mmcas.local',
+    role: cfg.role || (/^mmcas-(modeler|coder|writer)$/.test(String(cfg.authorName || '')) ? String(cfg.authorName).slice(6) : ''),
+    mmcasHome: cfg.mmcasHome || process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas'),
     remote: cfg.remote || 'origin',
     branch: cfg.branch || 'main',
     logDir: cfg.logDir || path.join(MMCAS_DIR, 'logs'),
@@ -88,11 +91,13 @@ function loadConfig() {
     healthCheck: cfg.healthCheck !== false,
     healthCheckBlockMojibake: cfg.healthCheckBlockMojibake === true,
     healthCheckMaxFileMB: cfg.healthCheckMaxFileMB ?? 32,
+    hintFile: cfg.hintFile || path.join(cfg.logDir || path.join(MMCAS_DIR, 'logs'), 'sync-hint.json'),
   };
 }
 
 // ---------- 基础设施 ----------
 const cfg = loadConfig();
+let RELAY = relayConfig(readTeamFile(cfg.repoDir) || {});
 mkdirSync(cfg.logDir, { recursive: true });
 const LOG_PATH = path.join(cfg.logDir, 'sync.log');
 const STATE_PATH = path.join(cfg.logDir, 'sync.state.json');
@@ -119,6 +124,43 @@ function readState() {
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+let wakeMain = null;
+let fsWatcher = null;
+let watchTimer = null;
+function sleepOrWake(ms) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      wakeMain = null;
+      resolve();
+    }, ms);
+    wakeMain = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+}
+function startWatch() {
+  if (fsWatcher) return;
+  try {
+    fsWatcher = watch(cfg.repoDir, { recursive: true }, (event, filename) => {
+      const name = String(filename || '');
+      if (!name || name.startsWith('.git')) return;
+      if (watchTimer) clearTimeout(watchTimer);
+      watchTimer = setTimeout(() => { if (wakeMain) wakeMain(); }, 2000);
+      if (watchTimer.unref) watchTimer.unref();
+    });
+    if (fsWatcher.unref) fsWatcher.unref();
+    log('文件监听已启动（2s debounce 唤醒同步）');
+  } catch (e) {
+    log(`文件监听启动失败（回退轮询）: ${String(e.message || e).slice(0, 120)}`);
+  }
 }
 
 // v1.2 T5.3：心跳——主循环每轮刷新状态文件（面板看门狗据新鲜度判断 daemon 存活）
@@ -353,54 +395,145 @@ async function commitLocal() {
   return { ok: true, changed: true };
 }
 
-async function fetchAndMerge() {
-  const f = await runGit(['fetch', cfg.remote, cfg.branch]);
+async function fetchAndMergeRemote(remote) {
+  const phases = { lsRemoteMs: 0, fetchMs: 0, mergeMs: 0 };
+  const ref = `${remote}/${cfg.branch}`;
+  let remoteHead = '';
+  let skipFetch = false;
+  const lsStart = Date.now();
+  const ls = await runGit(['ls-remote', remote, `refs/heads/${cfg.branch}`]);
+  phases.lsRemoteMs = Date.now() - lsStart;
+  if (ls.code !== 0) {
+    return { ok: false, conflict: false, msg: `ls-remote ${remote} 失败: ${ls.err.trim().slice(0, 160)}`, phases };
+  }
+  remoteHead = (ls.out || '').trim().split(/\s+/)[0] || '';
+  if (!remoteHead) {
+    return { ok: true, merged: false, empty: true, note: `${remote} 尚无分支（空 relay/仓库）`, phases, remoteHead, remote };
+  }
+  const tracking = await runGit(['rev-parse', ref]);
+  if (remoteHead && tracking.code === 0 && tracking.out.trim() === remoteHead) skipFetch = true;
+  let f = { code: 0, out: '', err: '' };
+  if (!skipFetch) {
+    const fetchStart = Date.now();
+    f = await runGit(['fetch', remote, cfg.branch]);
+    phases.fetchMs = Date.now() - fetchStart;
+  }
   if (f.code !== 0) {
-    // fetch 失败两种可能：网络问题 / 空远端仓无此 ref。二者都不致命：
-    // 空仓时 push 会创建分支；网络问题时 push 会退避。交给 push 环节判定。
-    return { ok: true, merged: false, note: `fetch 未成功（网络或空仓）: ${f.err.trim().slice(0, 100)}` };
+    return { ok: false, conflict: false, msg: `fetch ${remote} 未成功（网络或空仓）: ${f.err.trim().slice(0, 100)}`, phases };
   }
-  const m = await runGit(['merge', '--no-edit', 'FETCH_HEAD']);
-  if (m.code === 0) return { ok: true, merged: true, note: 'merge 成功' };
+  const mergeStart = Date.now();
+  const m = await runGit(['merge', '--no-edit', skipFetch ? ref : 'FETCH_HEAD']);
+  phases.mergeMs = Date.now() - mergeStart;
+  if (m.code === 0) return { ok: true, merged: true, note: 'merge 成功', phases, remoteHead, remote };
   if (await hasMergeConflict()) {
-    return { ok: false, conflict: true, msg: `merge 产生冲突: ${m.err.trim().slice(0, 200)}` };
+    return { ok: false, conflict: true, msg: `merge 产生冲突: ${m.err.trim().slice(0, 200)}`, phases, remote };
   }
-  return { ok: false, conflict: false, msg: `merge 失败: ${m.err.trim().slice(0, 200)}` };
+  return { ok: false, conflict: false, msg: `merge 失败: ${m.err.trim().slice(0, 200)}`, phases, remote };
+}
+
+async function fetchAndMerge() {
+  const remotes = relayRemotes(RELAY, cfg.remote);
+  let last = null;
+  for (const remote of remotes) {
+    const result = await fetchAndMergeRemote(remote);
+    if (result.ok) {
+      if (last) log(`relay 不可用，已回落 ${remote}。`);
+      return result;
+    }
+    last = result;
+    if (result.conflict) return result;
+    if (remote !== remotes[remotes.length - 1]) log(`同步源 ${remote} 失败，尝试下一个：${result.msg}`);
+  }
+  return last || { ok: true, merged: false, note: '无可用同步源', phases: {} };
+}
+
+async function pushToRemote(remote) {
+  let attempt = 0;
+  const started = Date.now();
+  while (attempt < cfg.pushMaxRetries) {
+    attempt += 1;
+    const r = await runGit(['push', remote, cfg.branch]);
+    if (r.code === 0) return { ok: true, msg: 'push 成功', pushMs: Date.now() - started, remote };
+    const wait = Math.min(60, 10 * 2 ** (attempt - 1));
+    log(`push 失败（${remote}，第 ${attempt}/${cfg.pushMaxRetries} 次）: ${r.err.trim().slice(0, 120)}，${wait}s 后重试`);
+    await sleep(wait * 1000);
+  }
+  return { ok: false, msg: `push 连续 ${cfg.pushMaxRetries} 次失败，保留本地 commit，等待网络恢复`, pushMs: Date.now() - started, remote };
 }
 
 async function pushWithBackoff() {
-  let attempt = 0;
-  while (attempt < cfg.pushMaxRetries) {
-    attempt += 1;
-    const r = await runGit(['push', cfg.remote, cfg.branch]);
-    if (r.code === 0) return { ok: true, msg: 'push 成功' };
-    const wait = Math.min(60, 10 * 2 ** (attempt - 1));
-    log(`push 失败（第 ${attempt}/${cfg.pushMaxRetries} 次）: ${r.err.trim().slice(0, 120)}，${wait}s 后重试`);
-    await sleep(wait * 1000);
+  const remotes = relayRemotes(RELAY, cfg.remote);
+  let last = null;
+  for (const remote of remotes) {
+    const result = await pushToRemote(remote);
+    if (result.ok) {
+      if (last) result.note = `relay 推送失败，已回落 ${remote}`;
+      if (RELAY.hybrid && remote === RELAY.remote) {
+        const mirror = await runGit(['push', cfg.remote, cfg.branch]);
+        result.mirror = mirror.code === 0;
+        result.mirrorNote = mirror.code === 0 ? '镜像已更新' : `镜像失败: ${mirror.err.trim().slice(0, 120)}`;
+      }
+      return result;
+    }
+    last = result;
+    if (remote !== remotes[remotes.length - 1]) log(`push 源 ${remote} 失败，尝试下一个：${result.msg}`);
   }
-  return { ok: false, msg: `push 连续 ${cfg.pushMaxRetries} 次失败，保留本地 commit，等待网络恢复` };
+  return last || { ok: false, msg: '无可用推送源' };
 }
 
 // ---------- 主循环 ----------
 let conflictMode = false;
 let lastBlockMsg = null;
+let relayReadyKey = '';
+
+async function ensureRelayRemote() {
+  if (!RELAY.enabled) { relayReadyKey = ''; return; }
+  const readyKey = `${RELAY.remote}|${RELAY.url}`;
+  if (readyKey === relayReadyKey) return;
+  const list = await runGit(['remote']);
+  const has = list.code === 0 && list.out.split(/\r?\n/).map((line) => line.trim()).includes(RELAY.remote);
+  const r = has
+    ? await runGit(['remote', 'set-url', RELAY.remote, RELAY.url])
+    : await runGit(['remote', 'add', RELAY.remote, RELAY.url]);
+  if (r.code !== 0) log(`relay remote 配置失败: ${r.err.trim().slice(0, 160)}`);
+  else {
+    relayReadyKey = readyKey;
+    log(`relay remote 就绪: ${RELAY.remote} -> ${RELAY.url}`);
+  }
+}
+
+function refreshRelay() {
+  const next = relayConfig(readTeamFile(cfg.repoDir) || {});
+  if (next.enabled !== RELAY.enabled || next.url !== RELAY.url || next.profile !== RELAY.profile) {
+    RELAY = next;
+    relayReadyKey = '';
+    log(`relay 配置更新: ${next.enabled ? `${next.profile} ${next.url}` : 'disabled'}`);
+  }
+}
 
 async function tick() {
+  refreshRelay();
+  await ensureRelayRemote();
+  const phases = {};
+  const tickStart = Date.now();
   if (conflictMode) {
     // 冲突模式：只尝试 fetch+merge（人类可能已在外解决冲突），不自动 commit/push
     const p = await fetchAndMerge();
+    Object.assign(phases, p.phases || {});
     if (p.ok) {
       conflictMode = false;
       log('冲突已解除，恢复正常同步。');
-      setState({ mode: 'normal', lastEvent: 'conflict-resolved' });
+      setState({ mode: 'normal', lastEvent: 'conflict-resolved', phases, durationMs: Date.now() - tickStart });
     } else {
-      setState({ mode: 'conflict', lastEvent: p.msg });
+      setState({ mode: 'conflict', lastEvent: p.msg, phases, durationMs: Date.now() - tickStart });
     }
     return;
   }
 
   // 1. 提交本地变更
+  const commitStart = Date.now();
   const c = await commitLocal();
+  phases.commitMs = Date.now() - commitStart;
   if (!c.ok) {
     if (c.blocked) {
       // v0.2：把"不提交坏内容/不吞冲突"放在优先级更高的位置 —— 整轮停下，只打点一次不刷屏
@@ -420,31 +553,69 @@ async function tick() {
     log('本地变更已提交。');
   }
 
+  // 1b. relay-only / 强制备份方案：同步前检查最近备份
+  if (RELAY.backupRequired) {
+    const team = readTeamFile(cfg.repoDir) || {};
+    const maxAgeHours = Math.max(1, Number(team.transport && team.transport.backupMaxAgeHours) || 24);
+    const role = cfg.role || String(cfg.authorName || '').replace(/^mmcas-/, '');
+    const home = cfg.mmcasHome || MMCAS_DIR;
+    const backupFile = role ? path.join(home, role, 'relay-backup.json') : path.join(home, 'relay-backup.json');
+    let backup = null;
+    try { backup = JSON.parse(readFileSync(backupFile, 'utf8')); } catch {}
+    const at = backup && backup.at ? Date.parse(backup.at) : NaN;
+    const fresh = Number.isFinite(at) && Date.now() - at <= maxAgeHours * 3600 * 1000;
+    if (!fresh) {
+      log(`relay-only 需先导出备份（最近 ${maxAgeHours}h 内）`);
+      setState({
+        mode: 'degraded',
+        lastEvent: `relay-only 需先导出备份（最近 ${maxAgeHours}h 内）；当前${backup?.at ? '备份已过期：' + backup.at : '尚无备份'}`,
+        backupRequired: true,
+        backupAt: backup?.at || null,
+        phases,
+        durationMs: Date.now() - tickStart,
+      });
+      return;
+    }
+  }
+
   // 2. 拉取远端并合并（merge 策略；冲突显式保留，绝不静默处理）
   const m = await fetchAndMerge();
+  Object.assign(phases, m.phases || {});
   if (!m.ok) {
     if (m.conflict) {
       conflictMode = true;
       log(`!! 检测到合并冲突，暂停自动提交/push，等待人类介入。${m.msg}`);
-      setState({ mode: 'conflict', lastEvent: m.msg });
+      setState({ mode: 'conflict', lastEvent: m.msg, phases, durationMs: Date.now() - tickStart });
     } else {
       log(`merge 异常: ${m.msg}`);
-      setState({ mode: 'degraded', lastEvent: m.msg });
+      setState({ mode: 'degraded', lastEvent: m.msg, phases, durationMs: Date.now() - tickStart });
     }
     return;
   }
 
   // 3. 推送
   const pushRes = await pushWithBackoff();
+  phases.pushMs = pushRes.pushMs || 0;
   if (pushRes.ok) {
-    setState({ mode: 'normal', lastEvent: `synced at ${new Date().toISOString()}` });
+    try {
+      const head = (await runGit(['rev-parse', 'HEAD'])).out.trim();
+      const team = readTeamFile(cfg.repoDir) || {};
+      const hintEnabled = !(team.sync && team.sync.hint === false);
+      if (head && hintEnabled) {
+        mkdirSync(path.dirname(cfg.hintFile), { recursive: true });
+        writeFileSync(cfg.hintFile, JSON.stringify({ head, at: new Date().toISOString() }) + '\n');
+      }
+    } catch {}
+    setState({ mode: 'normal', lastEvent: `synced at ${new Date().toISOString()}${pushRes.remote ? ` via ${pushRes.remote}` : ''}${pushRes.note ? ` · ${pushRes.note}` : ''}${pushRes.mirrorNote ? ` · ${pushRes.mirrorNote}` : ''}`, phases, lastRunAt: new Date().toISOString(), durationMs: Date.now() - tickStart, remote: pushRes.remote || m.remote || '', mirror: pushRes.mirror });
   } else {
-    setState({ mode: 'degraded', lastEvent: pushRes.msg });
+    setState({ mode: 'degraded', lastEvent: pushRes.msg, phases, durationMs: Date.now() - tickStart });
   }
 }
 
 async function main() {
   await acquireLock();
+  await ensureRelayRemote();
+  startWatch();
 
   // v0.2：读回上次的运行模式 —— 冲突模式必须跨重启保持
   const prev = readState();
@@ -467,12 +638,15 @@ async function main() {
     const elapsed = Date.now() - t0;
     heartbeat();   // v1.2 T5.3：每轮刷新心跳（面板看门狗依据）
     const wait = conflictMode ? cfg.conflictRetrySec : Math.max(1, cfg.pullIntervalSec - Math.floor(elapsed / 1000));
-    await sleep(wait * 1000);
+    await sleepOrWake(wait * 1000);
+    wakeMain = null;
   }
 }
 
 process.on('SIGINT', () => {
-  log('收到退出信号，结束。');
+  log('收到退出信号，结束');
+  if (fsWatcher) { try { fsWatcher.close(); } catch {} }
+  if (watchTimer) clearTimeout(watchTimer);
   process.exit(0);
 });
 

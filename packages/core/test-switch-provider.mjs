@@ -221,7 +221,7 @@ writeFileSync(path.join(webDir, 'cordis.patch.yml'), `# keep me
 writeFileSync(path.join(deskDir, 'cordis.patch.yml'), `- id: mmcas-panel
   config:
     workspaceDir: D:/ws
-    port: 19398
+    customPanelKeep: yes
 `);
 const credProfile = path.join(dh, '.credentials.yaml');
 const baseArgs = ['--config', path.join(cfgDir, 'providers.yaml'), '--dsh-home', dh, '--credentials', credProfile];
@@ -247,7 +247,7 @@ const webPatch2 = readFileSync(path.join(webDir, 'cordis.patch.yml'), 'utf8');
 const deskPatch2 = readFileSync(path.join(deskDir, 'cordis.patch.yml'), 'utf8');
 const multiChecks = [
   ['--profiles 同时写 web+desktop', webPatch2.includes('https://api.deepseek.com') && deskPatch2.includes('https://api.deepseek.com')],
-  ['desktop 保留 panel port', deskPatch2.includes('port: 19398')],
+  ['desktop 保留 panel 自定义键', deskPatch2.includes('customPanelKeep: yes')],
   ['二次写入不重复 llm entry', (webPatch2.match(/^- id: llm-deepseek$/gm) || []).length === 1 && (deskPatch2.match(/^- id: llm-deepseek$/gm) || []).length === 1],
 ];
 for (const [name, ok] of multiChecks) { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`); if (!ok) fail++; }
