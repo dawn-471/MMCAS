@@ -1,0 +1,98 @@
+param(
+  [string]$Base = (Split-Path -Parent $MyInvocation.MyCommand.Path)
+)
+
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath $Base).Path
+$logDir = Join-Path $root 'logs'
+if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+$log = Join-Path $logDir 'setup.log'
+
+function Write-Log([string]$Message) {
+  $line = "[{0}] {1}" -f (Get-Date -Format 's'), $Message
+  Add-Content -LiteralPath $log -Value $line -Encoding UTF8
+  Write-Host $line
+}
+
+try {
+  $planPath = Join-Path $root 'config\install-plan.json'
+  if (-not (Test-Path -LiteralPath $planPath)) {
+    throw "config\install-plan.json not found. Run MMCAS-Install.bat first."
+  }
+  $plan = Get-Content -LiteralPath $planPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $role = [string]$plan.role
+  $mode = [string]$plan.mode
+  $mmcasHome = Join-Path $env:LOCALAPPDATA 'mmcas'
+  $secrets = Join-Path $mmcasHome ("secrets\" + $role)
+
+  function Find-CoreScript([string]$Name) {
+    $packed = Join-Path $root ("pkg\core\" + $Name)
+    if (Test-Path -LiteralPath $packed) { return $packed }
+    $nested = Join-Path $root ("pkg\core\setup\" + $Name)
+    if (Test-Path -LiteralPath $nested) { return $nested }
+    return $null
+  }
+
+  if ($plan.steps.tailscale.enabled -eq $true) {
+    $ts = 'C:\Program Files\Tailscale\tailscale.exe'
+    if (-not (Test-Path -LiteralPath $ts)) {
+      $msi = Join-Path $root 'pkg\tailscale.msi'
+      if (Test-Path -LiteralPath $msi) {
+        Write-Log 'Installing Tailscale MSI (silent)'
+        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('"' + $msi + '"'), '/qn') -Wait -PassThru
+        if ($proc.ExitCode -ne 0) { Write-Log ("Tailscale MSI exit code: " + $proc.ExitCode) }
+        for ($i = 0; $i -lt 12 -and -not (Test-Path -LiteralPath $ts); $i++) { Start-Sleep -Seconds 5 }
+      } else {
+        Write-Log 'pkg\tailscale.msi missing; skipping automatic install'
+      }
+    }
+    if (Test-Path -LiteralPath $ts) {
+      & $ts ip -4 *> $null
+      if ($LASTEXITCODE -ne 0) {
+        $keyFile = Join-Path $secrets 'authkey.txt'
+        if (Test-Path -LiteralPath $keyFile) {
+          $key = (Get-Content -LiteralPath $keyFile -Raw).Trim()
+          & $ts up ("--authkey=" + $key) ("--hostname=mmcas-" + $role)
+          if ($LASTEXITCODE -ne 0) { throw 'Tailscale up failed' }
+          Write-Log 'Tailscale is online'
+        } else {
+          Write-Log 'Tailscale authkey missing; run tailscale up manually'
+        }
+      } else {
+        Write-Log 'Tailscale already online'
+      }
+    }
+  }
+
+  if ($plan.steps.ssh.enabled -eq $true) {
+    $ssh = Find-CoreScript 'enable-ssh.ps1'
+    if ($ssh) {
+      & powershell -NoProfile -ExecutionPolicy Bypass -File $ssh
+      if ($LASTEXITCODE -ne 0) { Write-Log 'enable-ssh.ps1 reported a failure (SSH is optional)' }
+    }
+    $remoteKey = Join-Path $secrets 'remote-key'
+    if (Test-Path -LiteralPath $remoteKey) {
+      $remoteDir = Join-Path $mmcasHome ("remote-keys\" + $role)
+      New-Item -ItemType Directory -Path $remoteDir -Force | Out-Null
+      Copy-Item -LiteralPath $remoteKey -Destination (Join-Path $remoteDir ("mmcas-" + $role)) -Force
+      Write-Log 'Installed per-device remote-control key'
+    }
+  }
+
+  if ($plan.steps.a2a.enabled -eq $true) {
+    $a2a = Find-CoreScript 'enable-a2a.ps1'
+    if ($a2a) {
+      $port = 19400
+      & powershell -NoProfile -ExecutionPolicy Bypass -File $a2a -Port $port
+      if ($LASTEXITCODE -ne 0) { Write-Log 'A2A firewall rule failed (optional)' }
+    }
+  }
+
+  Write-Log 'System setup steps complete'
+  exit 0
+} catch {
+  $message = $_.Exception.Message
+  Add-Content -LiteralPath $log -Value ("[ERROR] " + $message) -Encoding UTF8
+  Write-Error $message
+  exit 1
+}
