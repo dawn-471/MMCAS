@@ -6,13 +6,21 @@ if /i "%~1"=="--help" (
   echo Opens a local demo workspace. No API key, no Tailscale, no sync, no experts.
   exit /b 0
 )
-set "NODE=node"
-if exist "pkg\node\node.exe" set "NODE=pkg\node\node.exe"
-for /d %%d in ("pkg\node\node-*") do set "NODE=%%d\node.exe"
+if exist "pkg\core\setup\env.bat" (
+  call "pkg\core\setup\env.bat"
+  if errorlevel 1 (
+    echo ERROR: bundled runtime is missing or failed to extract.
+    pause
+    exit /b 1
+  )
+)
+set "NODE=%MMCAS_NODE%"
+if not defined NODE set "NODE=node"
+if not defined MMCAS_ROLE set "MMCAS_ROLE=modeler"
 set "DSH_HOME=%LOCALAPPDATA%\mmcas\dsh-home"
 if not exist "config\install-plan.json" (
   echo First run: preparing the MMCAS panel trial...
-  "%NODE%" pkg\core\setup\wizard.mjs --base "%CD%" --mode solo --role modeler --non-interactive --yes
+  "%NODE%" pkg\core\setup\wizard.mjs --base "%CD%" --mode solo --role %MMCAS_ROLE% --non-interactive --yes
   if errorlevel 1 (
     echo ERROR: trial setup failed.
     pause

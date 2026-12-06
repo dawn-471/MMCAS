@@ -25,12 +25,12 @@ function sha(file) {
   return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
 
-function runBat(dir, file, args = []) {
+function runBat(dir, file, args = [], env = {}) {
   return spawnSync('cmd.exe', ['/d', '/s', '/c', file, ...args], {
     cwd: dir,
     encoding: 'utf8',
-    timeout: 60000,
-    env: { ...process.env, MMCAS_ROLE: undefined },
+    timeout: 90000,
+    env: { ...process.env, MMCAS_ROLE: undefined, ...env },
   });
 }
 
@@ -64,6 +64,7 @@ console.log('\n[SB2] v2 包走向导');
   mkdirSync(path.join(dir, 'pkg', 'core', 'setup'), { recursive: true });
   copyFileSync(path.join(HERE, 'setup.bat'), path.join(dir, 'setup.bat'));
   copyFileSync(path.join(HERE, 'plan-query.mjs'), path.join(dir, 'pkg', 'core', 'setup', 'plan-query.mjs'));
+  copyFileSync(path.join(HERE, 'env.bat'), path.join(dir, 'pkg', 'core', 'setup', 'env.bat'));
   installNode(dir);
   writeFileSync(path.join(dir, 'pkg', 'core', 'setup', 'wizard.mjs'), `
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -94,11 +95,53 @@ console.log('\n[SB3] elevated 缺计划');
   const dir = path.join(ROOT, 'elevated');
   mkdirSync(dir, { recursive: true });
   copyFileSync(path.join(HERE, 'setup.bat'), path.join(dir, 'setup.bat'));
+  mkdirSync(path.join(dir, 'pkg', 'core', 'setup'), { recursive: true });
+  copyFileSync(path.join(HERE, 'env.bat'), path.join(dir, 'pkg', 'core', 'setup', 'env.bat'));
   installNode(dir);
   const result = runBat(dir, 'setup.bat', ['--elevated']);
   const output = (result.stdout || '') + (result.stderr || '');
   check('SB3 非零退出', result.status !== 0, String(result.status));
   check('SB3 提示先运行 Install', /Run MMCAS-Install\.bat first/i.test(output), output.slice(0, 300));
+}
+
+console.log('\n[SB6] SSH 入站脚本使用 v2.0 布局');
+{
+  const ssh = readFileSync(path.join(HERE, 'enable-ssh.ps1'), 'utf8');
+  check('SB6 openssh.zip 路径正确', !/\.\.\\\.\.\\pkg\\openssh\.zip/.test(ssh) && /\.\.\\\.\.\\openssh\.zip/.test(ssh), 'openssh path');
+  check('SB6 读取运行时 master.pub', /LOCALAPPDATA\\mmcas\\secrets\\master\.pub/i.test(ssh));
+  check('SB6 读取运行时 remote-pubkeys', /LOCALAPPDATA\\mmcas\\secrets\\remote-pubkeys\.json/i.test(ssh));
+}
+
+console.log('\n[SB5] UAC 取消返回非零');
+{
+  const dir = path.join(ROOT, 'uac');
+  mkdirSync(path.join(dir, 'pkg', 'core', 'setup'), { recursive: true });
+  copyFileSync(path.join(HERE, 'setup.bat'), path.join(dir, 'setup.bat'));
+  copyFileSync(path.join(HERE, 'plan-query.mjs'), path.join(dir, 'pkg', 'core', 'setup', 'plan-query.mjs'));
+  copyFileSync(path.join(HERE, 'env.bat'), path.join(dir, 'pkg', 'core', 'setup', 'env.bat'));
+  installNode(dir);
+  writeFileSync(path.join(dir, 'pkg', 'core', 'setup', 'wizard.mjs'), `
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const base = args[args.indexOf('--base') + 1] || process.cwd();
+const planFile = path.join(base, 'config', 'install-plan.json');
+if (args.includes('--plan-only')) {
+  mkdirSync(path.dirname(planFile), { recursive: true });
+  writeFileSync(planFile, JSON.stringify({ needsAdmin: true, mode: 'team', role: 'coder' }));
+}
+console.log(args.includes('--apply') ? 'WIZARD_APPLY' : 'WIZARD_PLAN');
+process.exit(0);
+`);
+  const bin = path.join(ROOT, 'uac-bin');
+  mkdirSync(bin, { recursive: true });
+  // A real .exe (where.exe returns 1 for these args) so cmd finds it before
+  // the system powershell.exe and the UAC failure path is exercised safely.
+  copyFileSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'where.exe'), path.join(bin, 'powershell.exe'));
+  const result = runBat(dir, 'setup.bat', ['--role', 'coder', '--mode', 'team'], { PATH: bin + path.delimiter + process.env.PATH });
+  const output = (result.stdout || '') + (result.stderr || '');
+  check('SB5 UAC 取消 exit1', result.status === 1, `${result.status} ${output.slice(0, 200)}`);
+  check('SB5 提示已取消', /cancelled|canceled/i.test(output), output.slice(0, 300));
 }
 
 console.log('\n[SB4] 帮助与启动器');

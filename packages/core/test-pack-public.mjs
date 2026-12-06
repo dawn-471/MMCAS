@@ -48,6 +48,8 @@ console.log('\n[PK1] public-only 构建');
   check('PK2 含 doctor-lib', existsSync(path.join(build, 'pkg', 'core', 'setup', 'doctor-lib.mjs')));
   check('PK2 含 secrets/store', existsSync(path.join(build, 'pkg', 'core', 'secrets', 'store.mjs')));
   check('PK2 含 setup-apply.ps1', existsSync(path.join(build, 'pkg', 'core', 'setup', 'setup-apply.ps1')));
+  check('PK2 含 env.bat', existsSync(path.join(build, 'pkg', 'core', 'setup', 'env.bat')));
+  check('PK2 不含旧 start-agent.bat', !existsSync(path.join(build, 'pkg', 'core', 'setup', 'start-agent.bat')));
   check('PK2 含 demo trial workspace', existsSync(path.join(build, 'pkg', 'core', 'demo', 'trial-workspace', 'tasks', 'T-DEMO001.md')));
   check('PK2 含 workspace-repo.example', existsSync(path.join(build, 'config', 'workspace-repo.example.txt')));
   check('PK2 不含 workspace-repo.txt', !existsSync(path.join(build, 'config', 'workspace-repo.txt')));
@@ -73,6 +75,8 @@ console.log('\n[PK2] 拒绝旧角色/edition');
   check('PK2 --role exit2', role.status === 2, `${role.status} ${(role.stderr || '').slice(0, 120)}`);
   const edition = run(['--out', path.join(ROOT, 'out-edition'), '--no-zip', '--edition', 'team']);
   check('PK2 --edition exit2', edition.status === 2, `${edition.status} ${(edition.stderr || '').slice(0, 120)}`);
+  const equals = run(['--out', path.join(ROOT, 'out-equals'), '--no-zip', '--role=coder']);
+  check('PK2 --role=coder exit2', equals.status === 2, `${equals.status} ${(equals.stderr || '').slice(0, 120)}`);
 }
 
 console.log('\n[PK3] 验尸阻断泄露');

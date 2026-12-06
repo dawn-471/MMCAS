@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeA2AToken } from './wizard.mjs';
+import { buildSshCommand, isSshRemote, writeA2AToken } from './wizard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..', '..');
@@ -104,9 +104,11 @@ console.log('\n[AP1] solo 面板试用 apply');
   check('AP1 不创建 secrets', !existsSync(path.join(home, 'secrets')));
   check('AP1 不创建 A2A token', !existsSync(path.join(home, 'a2a-token.txt')));
   check('AP1 生成 Trial 启动器', existsSync(path.join(base, 'MMCAS-Trial.bat')));
-  check('AP1 Trial 使用随包 Node', /pkg\\node/.test(readFileSync(path.join(base, 'MMCAS-Trial.bat'), 'utf8')));
+  const trialBat = readFileSync(path.join(base, 'MMCAS-Trial.bat'), 'utf8');
+  check('AP1 Trial 统一 env.bat', /env\.bat/.test(trialBat) && /MMCAS_NODE/.test(trialBat));
+  check('AP1 Trial 校验 solo mode', /p\.mode==='solo'/.test(trialBat));
   check('AP1 生成 doctor 启动器', existsSync(path.join(base, 'MMCAS-doctor.bat')));
-  check('AP1 doctor 使用随包 Node', /pkg\\node/.test(readFileSync(path.join(base, 'MMCAS-doctor.bat'), 'utf8')));
+  check('AP1 doctor 统一 env.bat', /env\.bat/.test(readFileSync(path.join(base, 'MMCAS-doctor.bat'), 'utf8')));
   check('AP1 安装 mmcas 命令入口', existsSync(path.join(home, 'bin', 'mmcas.bat')));
   check('AP1 不生成 Agent 启动器', !existsSync(path.join(base, 'MMCAS-Agent.bat')));
   const applied = JSON.parse(readFileSync(path.join(base, 'config', 'install-plan.json'), 'utf8'));
@@ -197,10 +199,13 @@ console.log('\n[AP4] 断点续跑与幂等');
   const beforePatch = readFileSync(patchFile, 'utf8');
   const trialFile = path.join(soloHome, 'trial', 'workspace', 'tasks', 'T-DEMO001.md');
   writeFileSync(trialFile, '# keep my edit\n');
+  const trialTeam = path.join(soloHome, 'trial', 'workspace', 'team.json');
+  writeFileSync(trialTeam, '{"custom":true}\n');
   const soloAgain = runApply(soloBase, soloPlan);
   check('AP4 solo 二次 apply', soloAgain.status === 0, (soloAgain.stderr || soloAgain.stdout || '').slice(0, 200));
   check('AP4 solo patch 不重复', readFileSync(patchFile, 'utf8') === beforePatch && (beforePatch.match(/- id: mmcas-panel/g) || []).length === 1);
   check('AP4 solo 用户改动保留', readFileSync(trialFile, 'utf8') === '# keep my edit\n');
+  check('AP4 solo team.json 用户改动保留', readFileSync(trialTeam, 'utf8') === '{"custom":true}\n');
 
   const teamBase = path.join(ROOT, 'team');
   const teamHome = path.join(ROOT, 'team-home');
@@ -224,6 +229,19 @@ console.log('\n[AP4] 断点续跑与幂等');
   check('AP4 workspace 用户文件保留', existsSync(marker));
   check('AP4 不重复克隆（.git 内容保留）', existsSync(fetchMarker));
   check('AP4 team patch 不重复', readFileSync(teamPatch, 'utf8') === teamPatchBefore && (teamPatchBefore.match(/- id: mmcas-panel/g) || []).length === 1);
+}
+
+console.log('\n[AP5] SSH deploy key 命令');
+{
+  check('AP5 git@ 识别', isSshRemote('git@github.com:org/ws.git') === true);
+  check('AP5 ssh:// 识别', isSshRemote('ssh://git@example.com/ws.git') === true);
+  check('AP5 https 不识别', isSshRemote('https://github.com/org/ws.git') === false);
+  check('AP5 本地路径不识别', isSshRemote('C:/tmp/ws.git') === false);
+  const github = buildSshCommand('git@github.com:org/ws.git', 'C:\\secret dir\\id_ed25519');
+  check('AP5 GitHub 走 443', github.includes('-p 443') && github.includes('HostKeyAlias=github.com'), github);
+  check('AP5 key 路径归一化', github.includes('C:/secret dir/id_ed25519') && github.includes('IdentitiesOnly=yes'), github);
+  const generic = buildSshCommand('ssh://git@example.com/ws.git', 'C:/keys/id');
+  check('AP5 非 GitHub 不加 443', !generic.includes('-p 443'), generic);
 }
 
 rmSync(ROOT, { recursive: true, force: true });

@@ -172,6 +172,7 @@ export function resolveApiKey(args) {
     if (!key) throw new Error(`--api-key-file 为空：${args.apiKeyFile}`);
     return { key, source: 'file' };
   }
+  if (args.inviteApiKey) return { key: String(args.inviteApiKey).trim(), source: 'invite' };
   if (args.nonInteractive) {
     throw new Error('team 模式需要 --api-key-file（模型 API key 文件）');
   }
@@ -336,6 +337,7 @@ export function copyTrialWorkspace(src, dest) {
 
 export function writeTrialTeamJson(dir, role) {
   const file = path.join(dir, 'team.json');
+  if (existsSync(file)) return file;
   const team = {
     version: 1,
     repo: '',
@@ -410,45 +412,42 @@ function ensurePanelProfile(base, profileDir, panelPkg, env, onlyWeb = false) {
 }
 
 function writeLaunchers(base, mode, role) {
-  const crlf = (lines) => lines.join('\r\n') + '\r\n';
-  const nodeSetup = [
-    'set "NODE=node"',
-    'if exist "pkg\\node\\node.exe" set "NODE=pkg\\node\\node.exe"',
-    'for /d %%d in ("pkg\\node\\node-*") do set "NODE=%%d\\node.exe"',
-  ];
-  const doctor = crlf([
-    '@echo off',
-    'setlocal',
-    'cd /d "%~dp0"',
-    ...nodeSetup,
-    '"%NODE%" pkg\\core\\setup\\doctor.mjs --json',
-    'pause',
-  ]);
-  writeFileSync(path.join(base, 'MMCAS-doctor.bat'), doctor);
-  if (mode === 'solo') {
-    const trial = crlf([
-      '@echo off',
-      'setlocal',
-      'cd /d "%~dp0"',
-      ...nodeSetup,
-      'set "DSH_HOME=%LOCALAPPDATA%\\mmcas\\dsh-home"',
-      'if not exist "config\\install-plan.json" (',
-      `  "%NODE%" pkg\\core\\setup\\wizard.mjs --mode solo --role ${role} --non-interactive --yes`,
-      ')',
-      'set "MMCAS_TRIAL=1"',
-      'dsh --profile web --no-open',
-    ]);
-    writeFileSync(path.join(base, 'MMCAS-Trial.bat'), trial);
-  } else {
-    const agent = crlf([
-      '@echo off',
-      'setlocal',
-      'cd /d "%~dp0"',
-      'set "DSH_HOME=%LOCALAPPDATA%\\mmcas\\dsh-home"',
-      'dsh --profile web --no-open',
-    ]);
-    writeFileSync(path.join(base, 'MMCAS-Agent.bat'), agent);
+  const names = ['MMCAS-doctor.bat', mode === 'solo' ? 'MMCAS-Trial.bat' : 'MMCAS-Agent.bat'];
+  for (const name of names) {
+    cpSync(path.join(HERE, name), path.join(base, name));
   }
+  // Keep the static launcher's first-run role configurable without rewriting it.
+  if (mode === 'solo') {
+    const trialFile = path.join(base, 'MMCAS-Trial.bat');
+    const text = readFileSync(trialFile, 'utf8').replace('set "MMCAS_ROLE=modeler"', `set "MMCAS_ROLE=${role}"`);
+    writeFileSync(trialFile, text);
+  }
+}
+
+export function isSshRemote(repo) {
+  return /^(?:git@|ssh:\/\/)/i.test(String(repo || ''));
+}
+
+export function buildSshCommand(repo, keyPath) {
+  const key = String(keyPath || '').replace(/\\/g, '/');
+  const base = `ssh -i "${key}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new`;
+  return /github\.com/i.test(String(repo || ''))
+    ? `${base} -p 443 -o HostKeyAlias=github.com`
+    : base;
+}
+
+function gitExecutable(base) {
+  const bundled = path.join(base, 'pkg', 'git', 'cmd', 'git.exe');
+  return existsSync(bundled) ? bundled : 'git';
+}
+
+function workspaceSshConfigured(base, workspace, repo, keyPath, env) {
+  if (!isSshRemote(repo) || !keyPath || !existsSync(keyPath)) return false;
+  const command = buildSshCommand(repo, keyPath);
+  const result = spawnSync(gitExecutable(base), ['-C', workspace, 'config', 'core.sshCommand', command], {
+    encoding: 'utf8', windowsHide: true, timeout: 30000, env,
+  });
+  return result.status === 0;
 }
 
 function bundledNode(base) {
@@ -561,8 +560,9 @@ export async function applyPlan(plan, args, options = {}) {
     let apiKey = args.apiKey || '';
     if (!apiKey && args.apiKeyFile && existsSync(args.apiKeyFile)) apiKey = readFileSync(args.apiKeyFile, 'utf8').trim();
     if (!apiKey && options.invite?.payload?.apiKey) apiKey = String(options.invite.payload.apiKey).trim();
-    if (!apiKey) {
-      try { apiKey = readFileSync(path.join(secretsDir, 'provider.key'), 'utf8').trim(); } catch {}
+    for (const name of ['provider.key', 'apikey.txt']) {
+      if (apiKey) break;
+      try { apiKey = readFileSync(path.join(secretsDir, name), 'utf8').trim(); } catch {}
     }
     if (apiKey) {
       writeSecretIfChanged(mmcasHome, role, 'providerKey', apiKey + (apiKey.endsWith('\n') ? '' : '\n'));
@@ -590,14 +590,25 @@ export async function applyPlan(plan, args, options = {}) {
     }
 
     const workspace = path.join(base, 'workspace');
+    const deployKey = path.join(secretsDir, 'id_ed25519');
+    const sshCommand = isSshRemote(plan.repo) && existsSync(deployKey) ? buildSshCommand(plan.repo, deployKey) : '';
+    const gitEnv = sshCommand ? { ...env, GIT_SSH_COMMAND: sshCommand } : env;
+    const git = gitExecutable(base);
     if (plan.repo && !existsSync(path.join(workspace, '.git'))) {
-      const clone = spawnSync('git', ['clone', plan.repo, workspace], { encoding: 'utf8', windowsHide: true, timeout: 300000, env });
+      const clone = spawnSync(git, ['clone', plan.repo, workspace], { encoding: 'utf8', windowsHide: true, timeout: 300000, env: gitEnv });
       if (clone.error || clone.status !== 0) {
         throw new Error(`工作区克隆失败：${clone.error?.message || clone.stderr || clone.stdout || `exit ${clone.status}`}`);
       }
       created.workspace = true;
     } else if (existsSync(path.join(workspace, '.git'))) {
-      spawnSync('git', ['-C', workspace, 'fetch', '--all'], { encoding: 'utf8', windowsHide: true, timeout: 120000, env });
+      spawnSync(git, ['-C', workspace, 'fetch', '--all'], { encoding: 'utf8', windowsHide: true, timeout: 120000, env: gitEnv });
+    }
+    if (existsSync(path.join(workspace, '.git'))) {
+      if (workspaceSshConfigured(base, workspace, plan.repo, deployKey, env)) {
+        console.log('[mmcas] workspace core.sshCommand 已指向 runtime deploy key');
+      } else if (isSshRemote(plan.repo) && !existsSync(deployKey)) {
+        console.warn('[mmcas] 警告: SSH 工作区缺少 deploy key，clone/fetch 将依赖系统 SSH 配置');
+      }
     }
 
     const teamFile = path.join(workspace, 'team.json');
@@ -727,6 +738,20 @@ async function main() {
     console.log(usage());
     process.exit(0);
   }
+  // Read the invite before transport/API-key validation: the bundle is the
+  // default onboarding path and carries role/repo/transport/API key metadata.
+  let invite = null;
+  if (args.invite && args.mode === 'team') {
+    try { invite = readInvite(args); } catch (error) {
+      console.error(`[mmcas] ${error.message}`);
+      process.exit(2);
+    }
+    if (!args.role) args.role = invite.role;
+    if (!args.transport) args.transport = invite.meta?.transportProfile || null;
+    if (!args.repo) args.repo = invite.meta?.repo || null;
+    if (!args.apiKeyFile && invite.payload?.apiKey) args.inviteApiKey = String(invite.payload.apiKey).trim();
+  }
+
   let existingPlan = null;
   if (args.apply) {
     try { existingPlan = readPlan(args.base); } catch (error) {
@@ -790,18 +815,11 @@ async function main() {
     }
     process.exit(1);
   }
-  let invite = null;
-  if (args.invite && args.mode === 'team') {
-    try { invite = readInvite(args); } catch (error) {
-      console.error(`[mmcas] ${error.message}`);
-      process.exit(2);
-    }
-  }
   const planFile = path.join(args.base, 'config', 'install-plan.json');
 
   if (args.apply) {
     try {
-      const result = await applyPlan(existingPlan, args);
+      const result = await applyPlan(existingPlan, args, { invite });
       if (args.json) {
         process.stdout.write(JSON.stringify({
           ok: true, stage: 'apply', appliedAt: result.appliedAt,

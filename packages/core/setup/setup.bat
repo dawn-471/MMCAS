@@ -35,7 +35,8 @@ if "!NEEDSADMIN!"=="1" (
   node "%WIZARD%" --base "%ROOT%" --apply %*
   if errorlevel 1 goto fail_wizard
   echo Requesting administrator privileges for Tailscale/SSH/firewall/autostart...
-  powershell -NoProfile -Command "Start-Process -FilePath '%ROOT%\setup.bat' -ArgumentList '--elevated' -Verb RunAs -WorkingDirectory '%ROOT%'"
+  powershell -NoProfile -Command "try { Start-Process -FilePath '%ROOT%\setup.bat' -ArgumentList '--elevated' -Verb RunAs -WorkingDirectory '%ROOT%' -ErrorAction Stop } catch { exit 1 }"
+  if errorlevel 1 goto fail_uac
   exit /b 0
 )
 
@@ -67,18 +68,9 @@ exit /b 0
 
 :: ---------- helpers ----------
 :ensure_node
-if exist "%ROOT%\pkg\node\node.exe" goto node_ready
-if not exist "%ROOT%\pkg\node.zip" exit /b 1
-powershell -NoProfile -Command "Expand-Archive -Force '%ROOT%\pkg\node.zip' '%ROOT%\pkg\node'" >nul 2>&1
-:node_ready
-set "NODEDIR="
-for /d %%d in ("%ROOT%\pkg\node\node-*") do set "NODEDIR=%%d"
-if not defined NODEDIR if exist "%ROOT%\pkg\node\node.exe" set "NODEDIR=%ROOT%\pkg\node"
-if not defined NODEDIR exit /b 1
-set "PATH=%NODEDIR%;%ROOT%\pkg\git\cmd;%PATH%"
-where node >nul 2>&1
-if errorlevel 1 exit /b 1
-exit /b 0
+if not exist "%ROOT%\pkg\core\setup\env.bat" exit /b 1
+call "%ROOT%\pkg\core\setup\env.bat"
+exit /b %ERRORLEVEL%
 
 :usage
 echo MMCAS universal installer
@@ -110,5 +102,13 @@ exit /b 1
 echo [%DATE% %TIME%] system setup failed>>"%LOG%"
 echo.
 echo ERROR: system setup failed. See "%LOG%" for details.
+pause
+exit /b 1
+
+:fail_uac
+echo [%DATE% %TIME%] administrator privileges were cancelled>>"%LOG%"
+echo.
+echo ERROR: administrator privileges were cancelled; Tailscale/SSH/firewall/autostart were not installed.
+echo Re-run MMCAS-Install.bat and approve the UAC prompt, or use --transport github-only.
 pause
 exit /b 1

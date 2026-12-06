@@ -19,7 +19,7 @@ function arg(name, fallback = null) {
   const index = args.indexOf(`--${name}`);
   return index >= 0 ? args[index + 1] : fallback;
 }
-if (args.includes('--role') || args.includes('--edition') || args.includes('--with-secrets')) {
+if (args.some((value) => /^--(role|edition|with-secrets)(?:=|$)/.test(value))) {
   console.error('旧角色定制包已移除：v2.0 只发布 MMCAS-<version>-universal.zip（零凭据）。');
   process.exit(2);
 }
@@ -73,10 +73,9 @@ for (const file of coreFiles) copy(`packages/core/${file}`, `core/${file}`);
 // setup / onboarding scripts
 const setupFiles = [
   'setup/setup.bat', 'setup/MMCAS-Install.bat', 'setup/MMCAS-Trial.bat', 'setup/MMCAS-doctor.bat',
-  'setup/MMCAS-Agent.bat', 'setup/doctor.mjs', 'setup/doctor.bat', 'setup/diagnose.bat',
+  'setup/MMCAS-Agent.bat', 'setup/doctor.mjs', 'setup/doctor.bat', 'setup/env.bat',
   'setup/enable-a2a.ps1', 'setup/enable-ssh.ps1', 'setup/init-relay.ps1', 'setup/update-ssh-command.mjs',
-  'setup/sshd_config.template', 'setup/fix-ssh.bat', 'setup/start-sync.bat', 'setup/start-agent.bat',
-  'setup/start-desktop.bat', 'setup/start-panel.bat', 'setup/start-bridge.bat', 'setup/mmcas.bat',
+  'setup/sshd_config.template', 'setup/start-sync.bat', 'setup/mmcas.bat',
 ];
 for (const file of setupFiles) copy(`packages/core/${file}`, `core/${file}`);
 
