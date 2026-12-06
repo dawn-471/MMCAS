@@ -411,11 +411,17 @@ function ensurePanelProfile(base, profileDir, panelPkg, env, onlyWeb = false) {
 
 function writeLaunchers(base, mode, role) {
   const crlf = (lines) => lines.join('\r\n') + '\r\n';
+  const nodeSetup = [
+    'set "NODE=node"',
+    'if exist "pkg\\node\\node.exe" set "NODE=pkg\\node\\node.exe"',
+    'for /d %%d in ("pkg\\node\\node-*") do set "NODE=%%d\\node.exe"',
+  ];
   const doctor = crlf([
     '@echo off',
     'setlocal',
     'cd /d "%~dp0"',
-    'node pkg\\core\\setup\\doctor.mjs --json',
+    ...nodeSetup,
+    '"%NODE%" pkg\\core\\setup\\doctor.mjs --json',
     'pause',
   ]);
   writeFileSync(path.join(base, 'MMCAS-doctor.bat'), doctor);
@@ -424,9 +430,10 @@ function writeLaunchers(base, mode, role) {
       '@echo off',
       'setlocal',
       'cd /d "%~dp0"',
+      ...nodeSetup,
       'set "DSH_HOME=%LOCALAPPDATA%\\mmcas\\dsh-home"',
       'if not exist "config\\install-plan.json" (',
-      `  node pkg\\core\\setup\\wizard.mjs --mode solo --role ${role} --non-interactive --yes`,
+      `  "%NODE%" pkg\\core\\setup\\wizard.mjs --mode solo --role ${role} --non-interactive --yes`,
       ')',
       'set "MMCAS_TRIAL=1"',
       'dsh --profile web --no-open',

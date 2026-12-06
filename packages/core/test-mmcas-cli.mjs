@@ -80,6 +80,7 @@ console.log('\n[CL6] PATH 安装脚本静态检查');
 {
   const ps1 = readFileSync(path.join(HERE, 'setup', 'setup-apply.ps1'), 'utf8');
   check('CL6 写 mmcas.bat', /mmcas\.bat/i.test(ps1) && /bin/i.test(ps1));
+  check('CL6 使用随包 Node', /pkg\\node/i.test(ps1));
   check('CL6 加入用户 PATH', /SetEnvironmentVariable\('Path'|SetEnvironmentVariable\("Path"|EnvironmentVariableTarget\]::User/i.test(ps1), ps1.slice(0, 120));
 }
 

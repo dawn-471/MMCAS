@@ -129,7 +129,13 @@ try {
   New-Item -ItemType Directory -Path $binDir -Force | Out-Null
   $cliBat = Join-Path $binDir 'mmcas.bat'
   $cliJs = Join-Path $root 'pkg\core\mmcas.mjs'
-  $cliContent = "@echo off`r`nnode `"$cliJs`" %*`r`n"
+  $nodeExe = Join-Path $root 'pkg\node\node.exe'
+  if (-not (Test-Path -LiteralPath $nodeExe)) {
+    $nodeDirs = Get-ChildItem -LiteralPath (Join-Path $root 'pkg\node') -Directory -Filter 'node-*' -ErrorAction SilentlyContinue
+    if ($nodeDirs) { $nodeExe = Join-Path $nodeDirs[0].FullName 'node.exe' }
+  }
+  if (-not (Test-Path -LiteralPath $nodeExe)) { $nodeExe = 'node' }
+  $cliContent = "@echo off`r`n`"$nodeExe`" `"$cliJs`" %*`r`n"
   Set-Content -LiteralPath $cliBat -Value $cliContent -Encoding ASCII
   $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
   if (-not $userPath) { $userPath = '' }
