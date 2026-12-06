@@ -1,0 +1,66 @@
+#!/usr/bin/env node
+import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from './wizard.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CLI = path.join(HERE, 'wizard.mjs');
+const ROOT = mkdtempSync(path.join(tmpdir(), 'mmcas-wizard-'));
+let pass = 0;
+let fail = 0;
+
+function check(name, condition, extra) {
+  if (condition) {
+    pass++;
+    console.log('  PASS  ' + name + (extra ? '  [' + extra + ']' : ''));
+  } else {
+    fail++;
+    console.log('  FAIL  ' + name + (extra ? '  [' + extra + ']' : ''));
+  }
+}
+
+function run(args, env = {}) {
+  return spawnSync(process.execPath, [CLI, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+    timeout: 30000,
+  });
+}
+
+console.log('\n[WZ1] parseArgs');
+{
+  const parsed = parseArgs(['--role', 'coder', '--mode', 'solo', '--non-interactive']);
+  check('WZ1 role', parsed.role === 'coder', parsed.role);
+  check('WZ1 mode', parsed.mode === 'solo', parsed.mode);
+  check('WZ1 nonInteractive', parsed.nonInteractive === true);
+  const paths = parseArgs(['--base', ROOT, '--mmcas-home', path.join(ROOT, 'home'), '--dsh-home', path.join(ROOT, 'dsh')]);
+  check('WZ1 base 解析', paths.base === path.resolve(ROOT), paths.base);
+  check('WZ1 mmcasHome 解析', paths.mmcasHome === path.resolve(ROOT, 'home'), paths.mmcasHome);
+  check('WZ1 dshHome 解析', paths.dshHome === path.resolve(ROOT, 'dsh'), paths.dshHome);
+  check('WZ1 默认 mode team', parseArgs([]).mode === 'team');
+  check('WZ1 boolean 标记', parseArgs(['--plan-only', '--json', '--yes']).planOnly === true
+    && parseArgs(['--plan-only', '--json', '--yes']).json === true
+    && parseArgs(['--plan-only', '--json', '--yes']).yes === true);
+}
+
+console.log('\n[WZ2] 非交互缺 role');
+{
+  const result = run(['--mode', 'solo', '--non-interactive', '--plan-only', '--base', ROOT, '--mmcas-home', path.join(ROOT, 'home')]);
+  check('WZ2 exit2', result.status === 2, String(result.status));
+  check('WZ2 提示 role', /role|角色/i.test((result.stderr || '') + (result.stdout || '')), (result.stderr || result.stdout || '').trim().slice(0, 160));
+}
+
+console.log('\n[WZ3] 非法 role / mode');
+{
+  const badRole = run(['--role', 'nobody', '--mode', 'solo', '--non-interactive', '--plan-only', '--base', ROOT, '--mmcas-home', path.join(ROOT, 'home')]);
+  check('WZ3 非法 role exit2', badRole.status === 2, String(badRole.status));
+  const badMode = run(['--role', 'coder', '--mode', 'nope', '--non-interactive', '--plan-only', '--base', ROOT, '--mmcas-home', path.join(ROOT, 'home')]);
+  check('WZ3 非法 mode exit2', badMode.status === 2, String(badMode.status));
+}
+
+rmSync(ROOT, { recursive: true, force: true });
+console.log(`\n==== ${pass} passed, ${fail} failed ====`);
+if (fail) process.exit(1);
