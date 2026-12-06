@@ -17,8 +17,8 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from './doctor-lib.mjs';
 import { validateTransport } from '../team/transport.mjs';
-import { openKeyBundle, readKeyBundle, writeKeyBundleFiles } from '../team/keybundle.mjs';
-import { applyWindowsAcl, ensureRoleSecretsDir, writeSecret } from '../secrets/store.mjs';
+import { KEY_BUNDLE_FILES, openKeyBundle, readKeyBundle, writeKeyBundleFiles } from '../team/keybundle.mjs';
+import { applyWindowsAcl, ensureRoleSecretsDir, readSecret, writeSecret } from '../secrets/store.mjs';
 import {
   ensureProfileLink, ensureProfileScaffold, getEntry, mergeProfileManifest,
   readText, setEntryConfigScalars, upsertEntry, writeText, yamlScalar,
@@ -287,11 +287,25 @@ export function readInvite(args) {
   return opened;
 }
 
-export function writeInviteSecrets(opened, secretsDir) {
+export function writeInviteSecrets(opened, secretsDir, options = {}) {
   mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
-  const files = writeKeyBundleFiles(secretsDir, opened.payload || {});
+  let payload = opened.payload || {};
+  if (options.overwrite === false) {
+    payload = Object.fromEntries(Object.entries(payload).filter(([key]) => {
+      const target = KEY_BUNDLE_FILES[key];
+      return !target || !existsSync(path.join(secretsDir, target));
+    }));
+  }
+  const files = writeKeyBundleFiles(secretsDir, payload);
   applyWindowsAcl(secretsDir);
   return files;
+}
+
+function writeSecretIfChanged(mmcasHome, role, name, value) {
+  const current = readSecret(mmcasHome, role, name);
+  if (current !== null && current.replace(/\r\n/g, '\n') === String(value).replace(/\r\n/g, '\n')) return false;
+  writeSecret(mmcasHome, role, name, value);
+  return true;
 }
 
 export function generateDeployKey(secretsDir, role = 'device') {
@@ -498,7 +512,7 @@ export async function applyPlan(plan, args, options = {}) {
     created.secrets = true;
 
     if (options.invite) {
-      writeInviteSecrets(options.invite, secretsDir);
+      writeInviteSecrets(options.invite, secretsDir, { overwrite: false });
     } else if (args.generateDeployKey && !existsSync(path.join(secretsDir, 'id_ed25519'))) {
       const generated = generateDeployKey(secretsDir, role);
       created.deployPublicKey = generated.publicKey;
@@ -511,10 +525,16 @@ export async function applyPlan(plan, args, options = {}) {
       try { apiKey = readFileSync(path.join(secretsDir, 'provider.key'), 'utf8').trim(); } catch {}
     }
     if (apiKey) {
-      writeSecret(mmcasHome, role, 'providerKey', apiKey + (apiKey.endsWith('\n') ? '' : '\n'));
+      writeSecretIfChanged(mmcasHome, role, 'providerKey', apiKey + (apiKey.endsWith('\n') ? '' : '\n'));
     }
 
-    if (plan.repo) writeFileSync(path.join(base, 'config', 'workspace-repo.txt'), String(plan.repo).trim() + '\n');
+    if (plan.repo) {
+      const repoFile = path.join(base, 'config', 'workspace-repo.txt');
+      const value = String(plan.repo).trim() + '\n';
+      let current = '';
+      try { current = readFileSync(repoFile, 'utf8'); } catch {}
+      if (current !== value) writeFileSync(repoFile, value);
+    }
 
     const workspace = path.join(base, 'workspace');
     if (plan.repo && !existsSync(path.join(workspace, '.git'))) {

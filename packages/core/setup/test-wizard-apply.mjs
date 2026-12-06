@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -182,6 +182,44 @@ console.log('\n[AP3] per-device A2A token');
   const tokenB = writeA2AToken(path.join(ROOT, 'token-home-b'), 'writer', path.join(ROOT, 'token-ws-b'));
   check('AP3 不同 role 不同 token', tokenA !== tokenB && tokenA.length >= 32 && tokenB.length >= 32);
   check('AP3 不写安装目录', !existsSync(path.join(base, 'pkg', 'a2a-token.txt')));
+}
+
+console.log('\n[AP4] 断点续跑与幂等');
+{
+  const soloBase = path.join(ROOT, 'solo');
+  const soloHome = path.join(ROOT, 'solo-home');
+  const soloPlan = JSON.parse(readFileSync(path.join(soloBase, 'config', 'install-plan.json'), 'utf8'));
+  const patchFile = path.join(soloHome, 'dsh-home', 'profiles', 'web', 'cordis.patch.yml');
+  const beforePatch = readFileSync(patchFile, 'utf8');
+  const trialFile = path.join(soloHome, 'trial', 'workspace', 'tasks', 'T-DEMO001.md');
+  writeFileSync(trialFile, '# keep my edit\n');
+  const soloAgain = runApply(soloBase, soloPlan);
+  check('AP4 solo 二次 apply', soloAgain.status === 0, (soloAgain.stderr || soloAgain.stdout || '').slice(0, 200));
+  check('AP4 solo patch 不重复', readFileSync(patchFile, 'utf8') === beforePatch && (beforePatch.match(/- id: mmcas-panel/g) || []).length === 1);
+  check('AP4 solo 用户改动保留', readFileSync(trialFile, 'utf8') === '# keep my edit\n');
+
+  const teamBase = path.join(ROOT, 'team');
+  const teamHome = path.join(ROOT, 'team-home');
+  const teamPlan = JSON.parse(readFileSync(path.join(teamBase, 'config', 'install-plan.json'), 'utf8'));
+  const deployKey = path.join(teamHome, 'secrets', 'coder', 'id_ed25519');
+  const providerKey = path.join(teamHome, 'secrets', 'coder', 'provider.key');
+  const pubBefore = readFileSync(`${deployKey}.pub`, 'utf8').trim();
+  const providerBefore = readFileSync(providerKey, 'utf8');
+  const providerMtime = statSync(providerKey).mtimeMs;
+  const marker = path.join(teamBase, 'workspace', 'user-marker.txt');
+  writeFileSync(marker, 'keep\n');
+  const fetchMarker = path.join(teamBase, 'workspace', '.git', 'KEEP');
+  writeFileSync(fetchMarker, 'keep\n');
+  const teamPatch = path.join(teamHome, 'dsh-home', 'profiles', 'web', 'cordis.patch.yml');
+  const teamPatchBefore = readFileSync(teamPatch, 'utf8');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const teamAgain = runApply(teamBase, teamPlan, ['--generate-deploy-key']);
+  check('AP4 team 二次 apply', teamAgain.status === 0, (teamAgain.stderr || teamAgain.stdout || '').slice(0, 240));
+  check('AP4 deploy key 不重生成', readFileSync(`${deployKey}.pub`, 'utf8').trim() === pubBefore);
+  check('AP4 provider.key 不重写', readFileSync(providerKey, 'utf8') === providerBefore && statSync(providerKey).mtimeMs === providerMtime);
+  check('AP4 workspace 用户文件保留', existsSync(marker));
+  check('AP4 不重复克隆（.git 内容保留）', existsSync(fetchMarker));
+  check('AP4 team patch 不重复', readFileSync(teamPatch, 'utf8') === teamPatchBefore && (teamPatchBefore.match(/- id: mmcas-panel/g) || []).length === 1);
 }
 
 rmSync(ROOT, { recursive: true, force: true });
