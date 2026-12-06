@@ -76,6 +76,17 @@ console.log('\n[CL5] mmcas.bat 入口');
   check('CL5 bat version', result.status === 0 && /2\.0\.0/.test((result.stdout || '') + (result.stderr || '')), `${result.status} ${(result.stdout || '').slice(0, 120)}`);
 }
 
+console.log('\n[CL7] solo repair 不写 team 配置');
+{
+  const base = path.join(ROOT, 'solo-repair');
+  mkdirSync(path.join(base, 'config'), { recursive: true });
+  writeFileSync(path.join(base, 'config', 'install-plan.json'), JSON.stringify({ schemaVersion: 1, mode: 'solo', role: 'modeler' }, null, 2));
+  const result = run(['repair', '--base', base, '--mode', 'solo'], { MMCAS_HOME: path.join(ROOT, 'solo-repair-home'), MMCAS_NO_PATH: '1' });
+  check('CL7 不写 sync.config', !existsSync(path.join(base, 'config', 'sync.config.json')));
+  check('CL7 不写 providers.yaml', !existsSync(path.join(base, 'config', 'providers.yaml')));
+  check('CL7 返回 doctor 状态', result.status === 0 || result.status === 1, String(result.status));
+}
+
 console.log('\n[CL6] PATH 安装脚本静态检查');
 {
   const ps1 = readFileSync(path.join(HERE, 'setup', 'setup-apply.ps1'), 'utf8');

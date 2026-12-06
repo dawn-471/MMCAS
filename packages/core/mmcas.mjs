@@ -61,6 +61,7 @@ function repair(args) {
   let plan = null;
   try { plan = JSON.parse(readFileSync(planFile, 'utf8')); } catch {}
   if (!plan || !plan.role) return doctorStatus;
+  if (plan.mode === 'solo') return doctorStatus;
   const mmcasHome = process.env.MMCAS_HOME || path.join(process.env.LOCALAPPDATA || '', 'mmcas');
   const dshHome = process.env.MMCAS_DSH_HOME || path.join(mmcasHome, 'dsh-home');
   const writeStatus = runNode(corePath('write-config.mjs'), [

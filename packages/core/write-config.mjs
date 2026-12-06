@@ -46,9 +46,10 @@ if (REPO_ARG) {
 }
 
 // 1. sync.config.json
+const bundledGit = path.join(BASE, 'pkg', 'git', 'cmd', 'git.exe');
 const syncCfg = {
   repoDir: path.join(BASE, 'workspace').replace(/\\/g, '/'),
-  gitBin: path.join(BASE, 'pkg', 'git', 'cmd', 'git.exe').replace(/\\/g, '/'),
+  gitBin: (existsSync(bundledGit) ? bundledGit : 'git').replace(/\\/g, '/'),
   pullIntervalSec: 60,
   authorName: `mmcas-${ROLE}`,
   authorEmail: `${ROLE}@mmcas.local`,
@@ -64,6 +65,14 @@ writeFileSync(path.join(cfgDir, 'sync.config.json'), JSON.stringify(syncCfg, nul
 const example = path.join(cfgDir, 'providers.example.yaml');
 const target = path.join(cfgDir, 'providers.yaml');
 if (!existsSync(target)) copyFileSync(example, target);
+try {
+  const yaml = readFileSync(target, 'utf8');
+  const keys = [...yaml.matchAll(/api_key:\s*["']?([^"'\s#]+)/g)].map((match) => match[1]);
+  const realKeys = keys.filter((value) => value && !/^(?:sk-your-key-here|sk-未填写|\*+|placeholder|<.*>)$/i.test(value));
+  if (realKeys.length) {
+    console.warn('[mmcas] 警告: providers.yaml 含非占位 api_key；v2.0 请把 key 放入 %LOCALAPPDATA%\\mmcas\\secrets\\<role>\\provider.key，配置只保留占位符');
+  }
+} catch {}
 
 // 3. dsh profile patch 生成（dsh 0.2.1 适配版）
 //    - 0.2.1 的 agent 平面仍由 agent preset 提供；官方 standard 已加入 time-context /

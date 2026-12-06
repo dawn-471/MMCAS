@@ -47,14 +47,15 @@ writeFileSync(path.join(profile, 'cordis.patch.yml'), `- id: mmcas-panel
 - id: other
   config:
     keep: yes
+    port: 1234
 `);
 const scope = path.join(profile, 'node_modules', '@mmcas');
 mkdirSync(scope, { recursive: true });
 const brokenLink = path.join(scope, 'dsh-panel');
 try { symlinkSync(path.join(ROOT, 'does-not-exist'), brokenLink, 'junction'); } catch {}
 
-function runFix() {
-  const result = spawnSync(process.execPath, [CLI, '--fix', '--json', '--mode', 'team', BASE], {
+function runFixAt(base, mode = 'team') {
+  const result = spawnSync(process.execPath, [CLI, '--fix', '--json', '--mode', mode, base], {
     encoding: 'utf8',
     env: { ...process.env, MMCAS_HOME: HOME, MMCAS_DSH_HOME: DSH_HOME, MMCAS_A2A_PORT: '47199' },
     timeout: 30000,
@@ -62,6 +63,9 @@ function runFix() {
   let json = null;
   try { json = JSON.parse(result.stdout); } catch {}
   return { result, json };
+}
+function runFix() {
+  return runFixAt(BASE, 'team');
 }
 
 console.log('\n[DF1] doctor --fix 安全修复');
@@ -73,9 +77,13 @@ check('DF1 创建 logs', existsSync(path.join(HOME, 'logs')));
 check('DF1 创建 experts', existsSync(path.join(HOME, 'experts')));
 check('DF1 清理失效链接', (() => { try { lstatSync(brokenLink); return false; } catch { return true; } })());
 const patch = readFileSync(path.join(profile, 'cordis.patch.yml'), 'utf8');
-check('DF1 删除 stale port', !/^\s{4}port:/m.test(patch), patch);
+const blocks = patch.split(/- id: /);
+const panelBlock = blocks.find((block) => block.startsWith('mmcas-panel')) || '';
+const otherBlock = blocks.find((block) => block.startsWith('other')) || '';
+check('DF1 删除 stale port', !/^\s{4}port:/m.test(panelBlock), panelBlock);
 check('DF1 保留 mmcas-panel', /id: mmcas-panel/.test(patch));
 check('DF1 保留其他配置', /id: other/.test(patch) && /keep: yes/.test(patch));
+check('DF1 保留其他插件 port', /port: 1234/.test(otherBlock), otherBlock);
 check('DF1 从 example 创建 providers.yaml', existsSync(path.join(BASE, 'config', 'providers.yaml'))
   && readFileSync(path.join(BASE, 'config', 'providers.yaml'), 'utf8') === readFileSync(path.join(BASE, 'config', 'providers.example.yaml'), 'utf8'));
 const plan = JSON.parse(readFileSync(path.join(BASE, 'config', 'install-plan.json'), 'utf8'));
@@ -93,6 +101,26 @@ const second = runFix();
 check('DF2 第二次 fixes 为空', second.json && Array.isArray(second.json.fixes) && second.json.fixes.length === 0, JSON.stringify(second.json && second.json.fixes));
 check('DF2 providers 未被覆盖', readFileSync(path.join(BASE, 'config', 'providers.yaml'), 'utf8') === readFileSync(path.join(BASE, 'config', 'providers.example.yaml'), 'utf8'));
 check('DF2 install-plan 未被改动', JSON.parse(readFileSync(path.join(BASE, 'config', 'install-plan.json'), 'utf8')).createdAt === plan.createdAt);
+
+console.log('\n[DF3] solo 模式不写 team 配置');
+{
+  const soloBase = path.join(ROOT, 'solo-install');
+  const soloHome = path.join(ROOT, 'solo-home');
+  mkdirSync(path.join(soloBase, 'config'), { recursive: true });
+  writeFileSync(path.join(soloBase, 'config', 'providers.example.yaml'), 'providers:\n  - id: deepseek\n    api_key: sk-your-key-here\n');
+  writeFileSync(path.join(soloBase, 'config', 'install-plan.json'), JSON.stringify({ schemaVersion: 1, mode: 'solo', role: 'modeler' }, null, 2));
+  const result = spawnSync(process.execPath, [CLI, '--fix', '--json', '--mode', 'solo', soloBase], {
+    encoding: 'utf8',
+    env: { ...process.env, MMCAS_HOME: soloHome, MMCAS_DSH_HOME: path.join(soloHome, 'dsh-home') },
+    timeout: 30000,
+  });
+  let json = null;
+  try { json = JSON.parse(result.stdout); } catch {}
+  check('DF3 输出 JSON', json !== null, (result.stderr || result.stdout || '').slice(0, 160));
+  check('DF3 不创建 providers.yaml', !existsSync(path.join(soloBase, 'config', 'providers.yaml')));
+  check('DF3 不创建 secrets', !existsSync(path.join(soloHome, 'secrets')));
+  check('DF3 不创建 experts', !existsSync(path.join(soloHome, 'experts')));
+}
 
 rmSync(ROOT, { recursive: true, force: true });
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
