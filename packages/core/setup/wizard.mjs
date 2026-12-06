@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { runChecks } from './doctor-lib.mjs';
 import { validateTransport } from '../team/transport.mjs';
 import { openKeyBundle, readKeyBundle, writeKeyBundleFiles } from '../team/keybundle.mjs';
-import { applyWindowsAcl } from '../secrets/store.mjs';
+import { applyWindowsAcl, writeSecret } from '../secrets/store.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -137,6 +137,71 @@ export async function resolveTransport(args) {
   const validation = validateTransport(team, { strict: false });
   if (!validation.ok) throw new Error(`传输方案依赖不完整：${validation.errors.join('；')}`);
   return { transport, team };
+}
+
+async function askHidden(question) {
+  if (process.platform === 'win32') {
+    const script = [
+      `$s = Read-Host -AsSecureString '${question.replace(/'/g, "''")}'`,
+      '$b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)',
+      'try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }',
+    ].join('; ');
+    const result = spawnSync('powershell', ['-NoProfile', '-Command', script], {
+      encoding: 'utf8',
+      stdio: ['inherit', 'pipe', 'inherit'],
+      windowsHide: true,
+      timeout: 120000,
+    });
+    if (result.error || result.status !== 0) throw new Error('读取隐藏输入失败');
+    return String(result.stdout || '').trim();
+  }
+  return ask(question);
+}
+
+export function resolveApiKey(args) {
+  if (args.mode === 'solo') return null;
+  if (args.apiKeyFile) {
+    if (!existsSync(args.apiKeyFile)) throw new Error(`--api-key-file 不存在：${args.apiKeyFile}`);
+    const key = readFileSync(args.apiKeyFile, 'utf8').trim();
+    if (!key) throw new Error(`--api-key-file 为空：${args.apiKeyFile}`);
+    return { key, source: 'file' };
+  }
+  if (args.nonInteractive) {
+    throw new Error('team 模式需要 --api-key-file（模型 API key 文件）');
+  }
+  return { key: null, source: 'interactive' };
+}
+
+export async function collectApiKey(args) {
+  const resolved = resolveApiKey(args);
+  if (!resolved) return null;
+  if (resolved.key) return resolved;
+  const key = await askHidden('模型 API key（输入不回显）: ');
+  if (!key) throw new Error('模型 API key 不能为空');
+  return { key, source: 'interactive' };
+}
+
+export function writeApiKey(args, key) {
+  if (!key) return null;
+  const mmcasHome = args.mmcasHome || defaultMmcasHome();
+  return writeSecret(mmcasHome, args.role, 'providerKey', String(key).trim() + '\n');
+}
+
+export async function validateApiKeyOnline(key, baseUrl, timeoutMs = 10000) {
+  if (!key || !baseUrl) return { ok: false, skipped: true };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${String(baseUrl).replace(/\/$/, '')}/models`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: controller.signal,
+    });
+    return { ok: response.ok, status: response.status };
+  } catch (error) {
+    return { ok: false, error: error.name === 'AbortError' ? 'timeout' : String(error.message || error) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function readInvite(args) {
@@ -262,12 +327,22 @@ async function main() {
   args.transport = transportInfo.transport;
   args.transportTeam = transportInfo.team;
 
+  let apiKeyInfo = null;
+  try {
+    apiKeyInfo = await collectApiKey(args);
+  } catch (error) {
+    console.error(`[mmcas] ${error.message}`);
+    process.exit(2);
+  }
+  args.apiKey = apiKeyInfo ? apiKeyInfo.key : null;
+
   const checked = await preflight(args);
   if (args.json) {
     process.stdout.write(JSON.stringify({
       ok: checked.ok,
       stage: 'preflight',
       transport: args.transport,
+      hasApiKey: Boolean(args.apiKey),
       counts: checked.counts,
       results: checked.results,
     }, null, 2) + '\n');
