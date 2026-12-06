@@ -11,7 +11,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { repairBrokenLinks } from '../profile-patch.mjs';
+import { findEntryRange, repairBrokenLinks } from '../profile-patch.mjs';
 import { validateTransport } from '../team/transport.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -198,8 +198,17 @@ export async function runChecks(options = {}) {
   for (const [id, [command, args]] of toolChecks) {
     if (mode === 'solo' && id === 'tailscale') continue;
     const result = run(command, args, { env });
-    if (result.error || result.status !== 0) warn(id, `${id} not available (${result.error?.message || `exit ${result.status}`})`);
-    else ok(id, String(result.stdout || '').trim().split(/\r?\n/)[0] || 'available');
+    if (result.error || result.status !== 0) {
+      const message = `${id} not available (${result.error?.message || `exit ${result.status}`})`;
+      const fix = id === 'pnpm'
+        ? '运行 MMCAS-Install.bat（会通过 corepack/npm 准备 pnpm）或手动安装 pnpm'
+        : id === 'git' ? '运行 MMCAS-Install.bat（会解压随包 PortableGit）或安装 Git' : null;
+      const required = id === 'pnpm' || (id === 'git' && mode !== 'solo');
+      if (required) fail(id, message, fix);
+      else warn(id, message, fix);
+    } else {
+      ok(id, String(result.stdout || '').trim().split(/\r?\n/)[0] || 'available');
+    }
   }
 
   // ---- plugin package and profiles ----
@@ -268,17 +277,40 @@ export async function runChecks(options = {}) {
     }
     if (secretsPresent) ok('secrets-dir', secretsDir);
     else warn('secrets-dir', `runtime secrets directory is missing or empty: ${secretsDir || secretsBase}`, '运行 MMCAS-Install.bat 重新执行向导并导入邀请包/写入 API key');
+    if (platform === 'win32' && secretsPresent) {
+      const acl = run('icacls', [secretsDir], { env });
+      const output = `${acl.stdout || ''}${acl.stderr || ''}`;
+      const hasInherited = /\(I\)/.test(output);
+      const user = String(env.USERNAME || '').trim();
+      const hasUser = user ? new RegExp(user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(output) : true;
+      if (!acl.error && acl.status === 0 && !hasInherited && hasUser) ok('secrets-acl', 'current user + SYSTEM only');
+      else warn('secrets-acl', 'secrets ACL still has inherited/other entries', `icacls "${secretsDir}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" /grant:r "*S-1-5-18:(OI)(CI)F"`);
+    }
 
     const workspaceGit = path.join(root, 'workspace', '.git');
     let remoteUrl = '';
+    let workspaceConfig = '';
     try {
-      const gitConfig = readFileSync(path.join(workspaceGit, 'config'), 'utf8');
-      const match = /\[remote "origin"\]([\s\S]*?)(?=\n\[|$)/.exec(gitConfig);
+      workspaceConfig = readFileSync(path.join(workspaceGit, 'config'), 'utf8');
+      const match = /\[remote "origin"\]([\s\S]*?)(?=\n\[|$)/.exec(workspaceConfig);
       const url = match ? /\burl\s*=\s*(\S+)/.exec(match[1]) : null;
       if (url) remoteUrl = url[1];
     } catch {}
     if (existsSync(workspaceGit) && remoteUrl) ok('workspace-remote', `origin ${remoteUrl}`);
     else fail('workspace-remote', `${path.join(root, 'workspace')} is not a git clone with remote.origin.url`, '运行 MMCAS-Install.bat 重新克隆工作区，或手动 git remote add origin <url>');
+
+    if (remoteUrl && /^(?:git@|ssh:\/\/)/i.test(remoteUrl)) {
+      const keyFile = path.join(secretsDir || path.join(mmcasHome, 'secrets', role || 'coder'), 'id_ed25519');
+      const sshLine = /sshCommand\s*=\s*(.+)/.exec(workspaceConfig);
+      const normalizedKey = keyFile.replace(/\\/g, '/');
+      if (!existsSync(keyFile)) {
+        warn('workspace-ssh-command', `SSH workspace has no runtime deploy key at ${keyFile}`, '导入邀请包或运行 MMCAS-Install.bat --generate-deploy-key');
+      } else if (!sshLine || !sshLine[1].replace(/\\/g, '/').includes(normalizedKey)) {
+        fail('workspace-ssh-command', 'workspace core.sshCommand does not point at the runtime deploy key', '运行 mmcas repair 或 MMCAS-Install.bat 重新写入 core.sshCommand');
+      } else {
+        ok('workspace-ssh-command', 'core.sshCommand points at the runtime deploy key');
+      }
+    }
 
     const teamCandidates = [path.join(root, 'workspace', 'team.json'), path.join(root, 'team.json')];
     const teamFile = teamCandidates.find((file) => existsSync(file)) || '';
@@ -415,18 +447,26 @@ export function applySafeFixes(options = {}) {
     const patchFile = path.join(profileDir, 'cordis.patch.yml');
     if (!existsSync(patchFile)) continue;
     const text = readFileSync(patchFile, 'utf8');
-    const cleaned = text.split('\n').filter((line) => !/^\s{4}port:\s*\d+\s*$/.test(line)).join('\n');
+    const lines = text.split('\n');
+    const range = findEntryRange(lines, 'mmcas-panel');
+    let cleaned = text;
+    if (range) {
+      const block = lines.slice(range.start, range.end).filter((line) => !/^\s{4}port:\s*\d+\s*$/.test(line));
+      cleaned = [...lines.slice(0, range.start), ...block, ...lines.slice(range.end)].join('\n');
+    }
     if (cleaned !== text) {
       writeFileSync(patchFile, cleaned);
       fixes.push({ action: 'remove-stale-port', target: patchFile });
     }
   }
 
-  const providers = path.join(root, 'config', 'providers.yaml');
-  const example = path.join(root, 'config', 'providers.example.yaml');
-  if (!existsSync(providers) && existsSync(example)) {
-    copyFileSync(example, providers);
-    fixes.push({ action: 'copy-providers-example', target: providers });
+  if (mode !== 'solo') {
+    const providers = path.join(root, 'config', 'providers.yaml');
+    const example = path.join(root, 'config', 'providers.example.yaml');
+    if (!existsSync(providers) && existsSync(example)) {
+      copyFileSync(example, providers);
+      fixes.push({ action: 'copy-providers-example', target: providers });
+    }
   }
 
   if (existsSync(planFile)) {

@@ -134,6 +134,22 @@ console.log('\n[DOC7] transport 非法 fail');
   writeValidWorkspace();
 }
 
+console.log('\n[DOC9] SSH workspace core.sshCommand');
+{
+  const keyFile = path.join(HOME, 'secrets', 'coder', 'id_ed25519');
+  writeFileSync(keyFile, 'test-key\n');
+  writeFileSync(path.join(BASE, 'workspace', '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = git@github.com:team/ws.git\n');
+  let result = await runChecks(teamOpts);
+  let item = result.results.find((entry) => entry.id === 'workspace-ssh-command');
+  check('DOC9 缺 sshCommand fail', item && item.level === 'fail', JSON.stringify(item));
+  writeFileSync(path.join(BASE, 'workspace', '.git', 'config'), `[core]\n\trepositoryformatversion = 0\n\tsshCommand = ssh -i "${keyFile.replace(/\\/g, '/')}" -p 443\n[remote "origin"]\n\turl = git@github.com:team/ws.git\n`);
+  result = await runChecks(teamOpts);
+  item = result.results.find((entry) => entry.id === 'workspace-ssh-command');
+  check('DOC9 正确 sshCommand ok', item && item.level === 'ok', JSON.stringify(item));
+  rmSync(keyFile, { force: true });
+  writeValidWorkspace();
+}
+
 console.log('\n[DOC8] solo 跳过 team 专属检查');
 {
   const solo = await runChecks({ ...teamOpts, mode: 'solo' });

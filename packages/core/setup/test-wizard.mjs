@@ -208,6 +208,44 @@ console.log('\n[WZ9] solo 演示工作区');
   check('WZ9 team legacy 无 repo', team.permissions.mode === 'legacy' && !team.repo && team.transport === null, JSON.stringify(team));
 }
 
+console.log('\n[WZ10] 仅邀请包的非交互安装');
+{
+  const bin = path.join(ROOT, 'bin-ok');
+  const env = {
+    ...process.env,
+    PATH: bin + path.delimiter + process.env.PATH,
+    LOCALAPPDATA: path.join(ROOT, 'empty-local'),
+    MMCAS_DSH_HOME: path.join(ROOT, 'dsh'),
+    MMCAS_NO_PATH: '1',
+  };
+  const repo = path.join(ROOT, 'invite-only-repo.git');
+  spawnSync('git', ['init', '--bare', repo], { encoding: 'utf8' });
+  const created = createKeyBundle({
+    role: 'coder',
+    payload: { deployKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----', apiKey: 'sk-test-invite-only' },
+    code: 'invite-only-code',
+    repo,
+    transportProfile: 'github-only',
+  });
+  const bundleFile = path.join(ROOT, 'invite-only.json');
+  writeKeyBundle(bundleFile, created.bundle);
+  const base = path.join(ROOT, 'invite-only');
+  const home = path.join(ROOT, 'invite-only-home');
+  mkdirSync(path.join(base, 'config'), { recursive: true });
+  writeFileSync(path.join(base, 'VERSION'), '2.0.0\n');
+  const cli = run(['--base', base, '--mmcas-home', home, '--dsh-home', path.join(ROOT, 'dsh'),
+    '--mode', 'team', '--invite', bundleFile, '--invite-code', 'invite-only-code',
+    '--non-interactive', '--plan-only', '--json'], env);
+  let json = null;
+  try { json = JSON.parse(cli.stdout); } catch {}
+  check('WZ10 exit0', cli.status === 0, (cli.stderr || cli.stdout || '').slice(0, 240));
+  check('WZ10 从邀请包补 role', json && json.plan && json.plan.role === 'coder', JSON.stringify(json && json.plan && json.plan.role));
+  check('WZ10 从邀请包补 transport', json && json.plan && json.plan.transport === 'github-only', JSON.stringify(json && json.plan && json.plan.transport));
+  check('WZ10 从邀请包补 repo', json && json.plan && json.plan.repo === repo, JSON.stringify(json && json.plan && json.plan.repo));
+  check('WZ10 写入 provider.key', existsSync(path.join(home, 'secrets', 'coder', 'provider.key')));
+  check('WZ10 输出不含邀请码', !(cli.stdout || '').includes('invite-only-code'));
+}
+
 rmSync(ROOT, { recursive: true, force: true });
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 if (fail) process.exit(1);
