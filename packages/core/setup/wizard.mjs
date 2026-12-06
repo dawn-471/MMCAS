@@ -526,6 +526,19 @@ export async function applyPlan(plan, args, options = {}) {
     }
     if (apiKey) {
       writeSecretIfChanged(mmcasHome, role, 'providerKey', apiKey + (apiKey.endsWith('\n') ? '' : '\n'));
+      if (args.online) {
+        let baseUrl = '';
+        for (const candidate of [path.join(base, 'config', 'providers.yaml'), path.join(base, 'config', 'providers.example.yaml')]) {
+          try {
+            const match = /base_url:\s*(\S+)/.exec(readFileSync(candidate, 'utf8'));
+            if (match) { baseUrl = match[1]; break; }
+          } catch {}
+        }
+        const online = await validateApiKeyOnline(apiKey, baseUrl);
+        if (!online.ok && !online.skipped) {
+          console.warn(`[mmcas] 警告: API key 在线校验失败（${online.error || online.status}），继续安装`);
+        }
+      }
     }
 
     if (plan.repo) {

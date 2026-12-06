@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, resolveApiKey, writeApiKey } from './wizard.mjs';
+import { parseArgs, resolveApiKey, validateApiKeyOnline, writeApiKey } from './wizard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, 'wizard.mjs');
@@ -82,6 +82,13 @@ console.log('\n[WA4] key 不出现在日志');
   });
   check('WA4 输出不含明文 key', !(cli.stdout || '').includes('sk-test-runtime-key') && !(cli.stderr || '').includes('sk-test-runtime-key'), (cli.stdout || cli.stderr || '').slice(0, 120));
   check('WA4 exit0', cli.status === 0, String(cli.status));
+}
+
+console.log('\n[WA5] --online 失败只告警');
+{
+  const result = await validateApiKeyOnline('sk-test', 'http://127.0.0.1:1', 300);
+  check('WA5 不可达返回 false', result.ok === false, JSON.stringify(result));
+  check('WA5 不抛异常', typeof result.error === 'string' || typeof result.status === 'number', JSON.stringify(result));
 }
 
 rmSync(ROOT, { recursive: true, force: true });
