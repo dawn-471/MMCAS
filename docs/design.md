@@ -791,3 +791,16 @@ node {CORE}/taskcard/taskcard.mjs report tasks <id> --as <role> \
 - **任务卡/提示词**：新卡写 `spec: v5`；专家 prompt override 读取 `<MMCAS_HOME>/prompts/<mode>/<dimension>.md`。
 - **feature flags 决策**：不引入 reportV2/outbox/a2aDurable/experts.resident 双重路径；保留 `permissions.mode` 与 `poller.mode` 兼容开关。
 - **仍待真实环境**：三端 Tailnet/relay、真实 dsh session 角色切换、专家真实模型/read-only、跨宿主 HA 多机接管、统一包密钥分发实操。
+
+## 27. v2.0 运行时版本矩阵
+
+| 组件 | 版本 | 说明 |
+|---|---|---|
+| Windows | 10/11 x64 | v2.0 仅支持 Windows |
+| Node.js（随包） | **24 LTS，>=24.9.0** | DSH CLI npm 包 `engines.node: >=24.9.0`；`download-vendor.sh` 探测 `v24.*`，doctor 的 `node-version` 检查低于 24.9.0 直接 FAIL |
+| DSH | `>=0.2.1-rc.3 <0.3.0` | 0.2.2-rc.5 为当前验证版本；0.3.x 明确拒绝 |
+| pnpm | 11.x | 安装时由 `npm install -g pnpm` 获取；用于 profile `pnpm install` |
+| Git | PortableGit（随包） | 工作区克隆与同步 |
+| Tailscale | 1.102.3 MSI（随包） | 仅 team + tailscale/relay 方案安装 |
+
+> 旧包（`--role coder|writer|modeler` / `--edition team`）在 v2.0 不再发布；安装目录内出现 `pkg/secrets` 会被 setup/doctor/pack 直接拒绝。

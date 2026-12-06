@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 V=vendor
 mkdir -p "$V"
 
-echo "[1/6] 探测 Node v22 LTS 最新版本（npmmirror）..."
-NODE_VERSION=$(curl -sL https://npmmirror.com/mirrors/node/index.json | grep -o '"version":"v22\.[0-9.]*"' | head -1 | grep -o 'v22\.[0-9.]*')
+echo "[1/6] 探测 Node v24 LTS 最新版本（npmmirror；DSH CLI 要求 >=24.9.0）..."
+NODE_VERSION=$(curl -sL https://npmmirror.com/mirrors/node/index.json | grep -o '"version":"v24\.[0-9.]*"' | head -1 | grep -o 'v24\.[0-9.]*')
 echo "  -> ${NODE_VERSION}"
 curl -L --fail -o "$V/node.zip" "https://npmmirror.com/mirrors/node/${NODE_VERSION}/node-${NODE_VERSION}-win-x64.zip" &
 
