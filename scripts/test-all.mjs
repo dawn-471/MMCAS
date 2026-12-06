@@ -18,6 +18,17 @@ const timeoutMs = timeoutIndex >= 0 ? Math.max(1000, Number(args[timeoutIndex + 
 const filterIndex = args.indexOf('--filter');
 const filter = filterIndex >= 0 ? String(args[filterIndex + 1] || '') : '';
 
+// Windows WinNAT/Hyper-V can reserve 58985-59184, which collides with fixed
+// 59xxx panel-test ports. Delegate to the reproducible remapped copy unless
+// the caller is already inside it (MMCAS_TEST_MAPPED=1), filtered, or opted out.
+if (process.platform === 'win32' && !process.env.MMCAS_TEST_MAPPED && !filter && !args.includes('--no-remap')) {
+  const mapped = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'test-all-mapped.mjs')], {
+    stdio: 'inherit',
+    env: { ...process.env, MMCAS_TEST_MAPPED: '1' },
+  });
+  process.exit(mapped.status === null ? 1 : mapped.status);
+}
+
 function walk(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === 'node_modules' || entry.name === '.git') continue;
