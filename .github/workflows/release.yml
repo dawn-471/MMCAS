@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cache vendor
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: mmcas-vendor-${{ hashFiles('scripts/download-vendor.sh') }}
+
+      - name: Download vendor assets
+        shell: bash
+        run: bash scripts/download-vendor.sh
+
+      - name: Run test suite
+        run: node scripts/test-all.mjs
+
+      - name: Build public release
+        run: node scripts/pack.mjs --out build
+
+      - name: Verify public package
+        run: node scripts/verify-public-package.mjs build/MMCAS-universal --json
+
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Release check
+        shell: bash
+        run: |
+          VERSION=$(cat VERSION)
+          node scripts/release-check.mjs --tag "$GITHUB_REF_NAME" \
+            --zip "build/MMCAS-${VERSION}-universal.zip" \
+            --dir build/MMCAS-universal
+
+      - name: Extract release notes
+        shell: bash
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const tag = process.env.GITHUB_REF_NAME.replace(/^v/, '');
+          const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const text = fs.readFileSync('CHANGELOG.md', 'utf8');
+          const match = text.match(new RegExp(`## v${escaped}[^\\n]*\\n[\\s\\S]*?(?=\\n## |$)`));
+          fs.writeFileSync('release-notes.md', (match ? match[0] : text).trim() + '\n');
+          NODE
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(cat VERSION)
+          gh release create "$GITHUB_REF_NAME" \
+            "build/MMCAS-${VERSION}-universal.zip" \
+            "build/MMCAS-${VERSION}-universal.zip.sha256" \
+            --title "MMCAS ${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md
