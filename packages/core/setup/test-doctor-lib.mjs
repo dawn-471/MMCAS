@@ -63,6 +63,85 @@ check('DOC2 返回结构完整', dshOnly.counts && Array.isArray(dshOnly.results
 check('DOC2 不包含插件检查', !dshOnly.results.some((item) => item.id === 'plugin-package'));
 check('DOC2 只包含 dsh 前缀检查', dshOnly.results.every((item) => /^dsh[-]/.test(item.id)), JSON.stringify(dshOnly.results.map((item) => item.id)));
 
+// ---- v2.0 checks ----
+const wsConfig = path.join(BASE, 'workspace', '.git', 'config');
+const teamFile = path.join(BASE, 'workspace', 'team.json');
+const providerKey = path.join(HOME, 'secrets', 'coder', 'provider.key');
+function writeValidWorkspace() {
+  writeFileSync(wsConfig, '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = git@example.com:team/ws.git\n');
+  writeFileSync(teamFile, JSON.stringify({
+    version: 1,
+    repo: 'git@example.com:team/ws.git',
+    tailscale: { enabled: false },
+    captain: 'coder',
+    permissions: { mode: 'equal' },
+    transport: { profile: 'github-only' },
+  }, null, 2));
+}
+writeValidWorkspace();
+writeFileSync(providerKey, 'sk-test-runtime\n');
+
+const teamOpts = { root: BASE, dshHome: DSH_HOME, mmcasHome: HOME, platform: process.platform, probe: false, mode: 'team', role: 'coder' };
+const newIds = ['node-version', 'install-layout', 'secrets-dir', 'workspace-remote', 'transport', 'provider-key'];
+
+console.log('\n[DOC3] v2.0 team 检查全绿');
+{
+  const team = await runChecks(teamOpts);
+  for (const id of newIds) {
+    check(`DOC3 ${id} ok`, team.results.some((item) => item.id === id && item.level === 'ok'), JSON.stringify(team.results.filter((item) => item.id === id)));
+  }
+}
+
+console.log('\n[DOC4] install-layout：pkg/secrets 必须 fail');
+{
+  mkdirSync(path.join(BASE, 'pkg', 'secrets', 'coder'), { recursive: true });
+  const result = await runChecks(teamOpts);
+  const item = result.results.find((entry) => entry.id === 'install-layout');
+  check('DOC4 install-layout fail', item && item.level === 'fail', JSON.stringify(item));
+  check('DOC4 install-layout 有 fix', item && typeof item.fix === 'string' && item.fix.length > 0);
+  rmSync(path.join(BASE, 'pkg', 'secrets'), { recursive: true, force: true });
+}
+
+console.log('\n[DOC5] provider-key / secrets-dir 缺失 warn');
+{
+  rmSync(providerKey, { force: true });
+  const result = await runChecks(teamOpts);
+  for (const id of ['secrets-dir', 'provider-key']) {
+    const item = result.results.find((entry) => entry.id === id);
+    check(`DOC5 ${id} warn`, item && item.level === 'warn', JSON.stringify(item));
+    check(`DOC5 ${id} 有 fix`, item && typeof item.fix === 'string' && item.fix.length > 0);
+  }
+  writeFileSync(providerKey, 'sk-test-runtime\n');
+}
+
+console.log('\n[DOC6] workspace-remote 缺失 fail');
+{
+  writeFileSync(wsConfig, '[core]\n\trepositoryformatversion = 0\n');
+  const result = await runChecks(teamOpts);
+  const item = result.results.find((entry) => entry.id === 'workspace-remote');
+  check('DOC6 workspace-remote fail', item && item.level === 'fail', JSON.stringify(item));
+  check('DOC6 workspace-remote 有 fix', item && typeof item.fix === 'string' && item.fix.length > 0);
+  writeValidWorkspace();
+}
+
+console.log('\n[DOC7] transport 非法 fail');
+{
+  writeFileSync(teamFile, JSON.stringify({ version: 1, repo: '', transport: { profile: 'relay-only', relay: { enabled: false } } }, null, 2));
+  const result = await runChecks(teamOpts);
+  const item = result.results.find((entry) => entry.id === 'transport');
+  check('DOC7 transport fail', item && item.level === 'fail', JSON.stringify(item));
+  check('DOC7 transport 有 fix', item && typeof item.fix === 'string' && item.fix.length > 0, item && item.fix);
+  writeValidWorkspace();
+}
+
+console.log('\n[DOC8] solo 跳过 team 专属检查');
+{
+  const solo = await runChecks({ ...teamOpts, mode: 'solo' });
+  const skipped = ['secrets-dir', 'workspace-remote', 'transport', 'provider-key', 'a2a-token', 'credentials'];
+  check('DOC8 无 team 专属检查', !solo.results.some((item) => skipped.includes(item.id)), JSON.stringify(solo.results.map((item) => item.id)));
+  check('DOC8 node-version 仍检查', solo.results.some((item) => item.id === 'node-version' && item.level === 'ok'));
+}
+
 rmSync(ROOT, { recursive: true, force: true });
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 if (fail) process.exit(1);

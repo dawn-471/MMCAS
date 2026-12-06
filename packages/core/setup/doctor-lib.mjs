@@ -4,17 +4,20 @@
  * doctor.mjs is a thin CLI around runChecks(); setup/wizard.mjs calls the same
  * library so preflight, apply, and manual diagnosis stay consistent.
  */
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { repairBrokenLinks } from '../profile-patch.mjs';
+import { validateTransport } from '../team/transport.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 export const DEFAULT_ROOT = path.resolve(HERE, '..', '..', '..');
-export const MIN_NODE_VERSION = '22.0.0';
+export const MIN_NODE_VERSION = '24.9.0';
 
 export function defaultInstallRoot() {
   return DEFAULT_ROOT;
@@ -141,6 +144,8 @@ export async function runChecks(options = {}) {
   const mmcasHome = resolveMmcasHome(options, env);
   const dshHome = resolveDshHome(options, env, mmcasHome);
   const mode = options.mode === 'solo' || options.mode === 'team' ? options.mode : (readPlanMode(root) || 'team');
+  const plan = readJson(path.join(root, 'config', 'install-plan.json')) || {};
+  const role = options.role || plan.role || '';
   const results = [];
   const add = (level, id, message, fix = null) => results.push({ id, level, message, ...(fix ? { fix } : {}) });
   const ok = (id, message) => add('ok', id, message);
@@ -175,8 +180,15 @@ export async function runChecks(options = {}) {
 
   // ---- local prerequisites ----
   const nodeVersion = process.versions.node;
-  if (compareVersions(nodeVersion, MIN_NODE_VERSION) >= 0) ok('node', `Node.js ${nodeVersion}`);
-  else fail('node', `Node.js ${nodeVersion}; DSH/MMCAS need >=${MIN_NODE_VERSION}`, '使用 MMCAS 自带 Node 24（setup.bat 自动解压）');
+  if (compareVersions(nodeVersion, MIN_NODE_VERSION) >= 0) ok('node-version', `Node.js ${nodeVersion} (>= ${MIN_NODE_VERSION})`);
+  else fail('node-version', `Node.js ${nodeVersion} is below ${MIN_NODE_VERSION}; DSH CLI requires >=24.9.0`, '使用 MMCAS 自带 Node 24（setup.bat 自动解压）');
+
+  const legacySecrets = path.join(root, 'pkg', 'secrets');
+  if (existsSync(legacySecrets)) {
+    fail('install-layout', `legacy pkg/secrets exists in the install directory: ${legacySecrets}`, '删除旧角色包并改用 MMCAS-<version>-universal.zip 重新安装');
+  } else {
+    ok('install-layout', 'no pkg/secrets in install directory');
+  }
 
   const toolChecks = [
     ['pnpm', platform === 'win32' ? [env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'pnpm --version']] : ['pnpm', ['--version']]],
@@ -236,6 +248,74 @@ export async function runChecks(options = {}) {
   for (const expected of ['web', 'desktop']) {
     if (mode === 'solo' && expected === 'desktop') continue;
     if (!profileNames.includes(expected)) warn(`profile-${expected}`, `${expected} profile not initialized at ${path.join(profilesDir, expected)}`, '运行 MMCAS-Install.bat 重新执行向导');
+  }
+
+  // ---- v2.0 team-only checks ----
+  if (mode !== 'solo') {
+    const secretsBase = path.join(mmcasHome, 'secrets');
+    let secretsDir = role ? path.join(secretsBase, role) : '';
+    let secretsPresent = false;
+    if (secretsDir) {
+      try { secretsPresent = existsSync(secretsDir) && readdirSync(secretsDir).length > 0; } catch {}
+    } else {
+      try {
+        const candidates = readdirSync(secretsBase, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+        for (const entry of candidates) {
+          const dir = path.join(secretsBase, entry.name);
+          if (readdirSync(dir).length > 0) { secretsDir = dir; secretsPresent = true; break; }
+        }
+      } catch {}
+    }
+    if (secretsPresent) ok('secrets-dir', secretsDir);
+    else warn('secrets-dir', `runtime secrets directory is missing or empty: ${secretsDir || secretsBase}`, '运行 MMCAS-Install.bat 重新执行向导并导入邀请包/写入 API key');
+
+    const workspaceGit = path.join(root, 'workspace', '.git');
+    let remoteUrl = '';
+    try {
+      const gitConfig = readFileSync(path.join(workspaceGit, 'config'), 'utf8');
+      const match = /\[remote "origin"\]([\s\S]*?)(?=\n\[|$)/.exec(gitConfig);
+      const url = match ? /\burl\s*=\s*(\S+)/.exec(match[1]) : null;
+      if (url) remoteUrl = url[1];
+    } catch {}
+    if (existsSync(workspaceGit) && remoteUrl) ok('workspace-remote', `origin ${remoteUrl}`);
+    else fail('workspace-remote', `${path.join(root, 'workspace')} is not a git clone with remote.origin.url`, '运行 MMCAS-Install.bat 重新克隆工作区，或手动 git remote add origin <url>');
+
+    const teamCandidates = [path.join(root, 'workspace', 'team.json'), path.join(root, 'team.json')];
+    const teamFile = teamCandidates.find((file) => existsSync(file)) || '';
+    const team = teamFile ? readJson(teamFile) : null;
+    if (!team) {
+      fail('transport', `team.json not found (${teamCandidates.join(' or ')})`, '运行 MMCAS-Install.bat 重新执行向导生成 team.json');
+    } else {
+      try {
+        const validation = validateTransport(team, { strict: true });
+        if (validation.ok) {
+          ok('transport', `profile ${validation.transport.profile}`);
+        } else {
+          const firstFix = (validation.issues || []).find((issue) => issue.fix)?.fix;
+          fail('transport', `transport validation failed: ${validation.errors.join('; ')}`, firstFix || '运行 MMCAS-Install.bat 重新选择传输方案');
+        }
+      } catch (error) {
+        fail('transport', `transport validation error: ${error.message || error}`, '运行 MMCAS-Install.bat 重新选择传输方案');
+      }
+    }
+
+    let providerValue = '';
+    if (secretsDir) {
+      try {
+        const file = path.join(secretsDir, 'provider.key');
+        if (existsSync(file)) providerValue = readFileSync(file, 'utf8').trim();
+      } catch {}
+    }
+    if (!providerValue) {
+      try {
+        const creds = readFileSync(path.join(dshHome, '.credentials.yaml'), 'utf8');
+        const match = /MMCAS_PROVIDER_KEY:\s*(\S+)/.exec(creds);
+        if (match) providerValue = match[1].replace(/^['"]|['"]$/g, '');
+      } catch {}
+    }
+    const placeholder = !providerValue || /^(?:\*+|sk-your-key-here|sk-未填写|<.*>)$/i.test(providerValue);
+    if (!placeholder) ok('provider-key', 'runtime provider key present');
+    else warn('provider-key', 'no provider.key or MMCAS_PROVIDER_KEY credentials found', '运行 MMCAS-Install.bat 填写模型 API key，或把 provider.key 放入 secrets/<role>/');
   }
 
   // ---- A2A, workspace, credentials ----
