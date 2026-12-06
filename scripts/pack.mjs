@@ -79,6 +79,12 @@ const setupFiles = [
 ];
 for (const file of setupFiles) copy(`packages/core/${file}`, `core/${file}`);
 
+// v2.0 onboarding, runtime secret store, trial data
+for (const file of ['setup/wizard.mjs', 'setup/doctor-lib.mjs', 'setup/plan-query.mjs', 'setup/setup-apply.ps1', 'secrets/store.mjs']) {
+  copy(`packages/core/${file}`, `core/${file}`);
+}
+copy('packages/core/demo/trial-workspace', 'core/demo/trial-workspace');
+
 // roles and shared skills (universal package always carries all roles)
 for (const role of ['modeler', 'coder', 'writer']) {
   copy(`packages/${role}/role.md`, `core/roles/${role}/role.md`);
@@ -116,7 +122,14 @@ if (existsSync(ptyDir)) {
 
 // config templates
 copy('packages/core/config/providers.example.yaml', '../config/providers.example.yaml');
+if (existsSync(path.join(ROOT, 'packages', 'core', 'config', 'workspace-repo.example.txt'))) {
+  copy('packages/core/config/workspace-repo.example.txt', '../config/workspace-repo.example.txt');
+}
 copy('packages/core/setup/setup.bat', '../setup.bat');
+copy('VERSION', '../VERSION');
+for (const launcher of ['MMCAS-Install.bat', 'MMCAS-Trial.bat', 'MMCAS-doctor.bat', 'MMCAS-Agent.bat']) {
+  copy(`packages/core/setup/${launcher}`, `../${launcher}`);
+}
 
 // ---------------------------------------------------------------------------
 // Normalize line endings/encoding: bat/cmd/ps1 -> CRLF + GBK (cmd native).
@@ -156,6 +169,30 @@ function normalizeText(dir) {
 }
 const normalized = normalizeText(BUILD);
 console.log(`归一化: ${normalized.n} 个文件行尾, ${normalized.gbk} 个 bat/cmd 转 GBK`);
+
+// ---------------------------------------------------------------------------
+// Build manifest: version / commit / builtAt / sha256 per file
+// ---------------------------------------------------------------------------
+function walkFiles(dir, base = dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkFiles(file, base, out);
+    else if (entry.isFile()) out.push({ absolute: file, relative: path.relative(base, file).split(path.sep).join('/') });
+  }
+  return out;
+}
+const files = {};
+for (const item of walkFiles(BUILD)) {
+  if (item.relative === 'build-manifest.json') continue;
+  files[item.relative] = createHash('sha256').update(readFileSync(item.absolute)).digest('hex');
+}
+const commit = (() => {
+  const result = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8', cwd: ROOT });
+  return result.status === 0 ? String(result.stdout || '').trim() : 'unknown';
+})();
+const manifest = { version, commit, builtAt: new Date().toISOString(), files };
+writeFileSync(path.join(BUILD, 'build-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+console.log(`构建清单: ${Object.keys(files).length} 个文件, version=${version}, commit=${commit}`);
 
 // ---------------------------------------------------------------------------
 // Zip

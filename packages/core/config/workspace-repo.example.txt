@@ -1,0 +1,2 @@
+﻿# 工作区 git 地址（示例）；安装时由向导写入 config/workspace-repo.txt
+# git@github.com:your-org/mmcas-workspace.git

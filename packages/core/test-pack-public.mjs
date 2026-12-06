@@ -44,6 +44,27 @@ console.log('\n[PK1] public-only 构建');
   check('PK1 不含 providers.yaml', !existsSync(path.join(build, 'config', 'providers.yaml')));
   check('PK1 含 setup.bat', existsSync(path.join(build, 'setup.bat')));
   check('PK1 含核心插件', existsSync(path.join(build, 'pkg', 'plugins', 'dsh-panel-mmcas', 'package.json')));
+  check('PK2 含 wizard', existsSync(path.join(build, 'pkg', 'core', 'setup', 'wizard.mjs')));
+  check('PK2 含 doctor-lib', existsSync(path.join(build, 'pkg', 'core', 'setup', 'doctor-lib.mjs')));
+  check('PK2 含 secrets/store', existsSync(path.join(build, 'pkg', 'core', 'secrets', 'store.mjs')));
+  check('PK2 含 setup-apply.ps1', existsSync(path.join(build, 'pkg', 'core', 'setup', 'setup-apply.ps1')));
+  check('PK2 含 demo trial workspace', existsSync(path.join(build, 'pkg', 'core', 'demo', 'trial-workspace', 'tasks', 'T-DEMO001.md')));
+  check('PK2 含 workspace-repo.example', existsSync(path.join(build, 'config', 'workspace-repo.example.txt')));
+  check('PK2 不含 workspace-repo.txt', !existsSync(path.join(build, 'config', 'workspace-repo.txt')));
+  for (const launcher of ['MMCAS-Install.bat', 'MMCAS-Trial.bat', 'MMCAS-doctor.bat', 'MMCAS-Agent.bat']) {
+    check(`PK2 含 ${launcher}`, existsSync(path.join(build, launcher)));
+  }
+  check('PK2 VERSION', existsSync(path.join(build, 'VERSION')) && readFileSync(path.join(build, 'VERSION'), 'utf8').trim() === '2.0.0');
+  check('PK2 不含 logs/workspace', !existsSync(path.join(build, 'logs')) && !existsSync(path.join(build, 'workspace')));
+  const manifestFile = path.join(build, 'build-manifest.json');
+  let manifest = null;
+  try { manifest = JSON.parse(readFileSync(manifestFile, 'utf8')); } catch {}
+  check('PK2 manifest 可解析', manifest !== null);
+  check('PK2 manifest 字段', manifest && manifest.version === '2.0.0' && typeof manifest.commit === 'string'
+    && !Number.isNaN(Date.parse(manifest.builtAt)) && manifest.files && Object.keys(manifest.files).length > 20, JSON.stringify(manifest && { version: manifest.version, commit: manifest.commit, files: Object.keys(manifest.files || {}).length }));
+  const sample = 'VERSION';
+  check('PK2 manifest sha256 正确', manifest && manifest.files[sample] === createHash('sha256').update(readFileSync(path.join(build, sample))).digest('hex'));
+  check('PK2 manifest 不含自身', manifest && !manifest.files['build-manifest.json']);
 }
 
 console.log('\n[PK2] 拒绝旧角色/edition');
