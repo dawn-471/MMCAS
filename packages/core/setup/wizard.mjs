@@ -8,7 +8,7 @@
  *
  * Exit codes: 0 success, 1 needs user action (DSH/admin/key), 2 invalid args.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
@@ -204,6 +204,67 @@ export async function validateApiKeyOnline(key, baseUrl, timeoutMs = 10000) {
   }
 }
 
+function readVersion(base) {
+  try {
+    const value = readFileSync(path.join(base, 'VERSION'), 'utf8').trim();
+    if (value) return value;
+  } catch {}
+  return '2.0.0';
+}
+
+export function buildPlan(args, context = {}) {
+  const mode = args.mode;
+  const role = args.role;
+  const invite = context.invite || null;
+  const transport = mode === 'solo' ? null : args.transport;
+  const repo = mode === 'solo' ? null : (args.repo || (invite && invite.meta && invite.meta.repo) || null);
+  const tailscale = mode === 'team' && transport !== 'github-only';
+  const relay = mode === 'team' && Boolean(transport && transport.startsWith('relay'));
+  const secretsDir = mode === 'team' ? path.join(args.mmcasHome, 'secrets', role) : null;
+  const steps = mode === 'solo'
+    ? {
+      tailscale: { enabled: false },
+      ssh: { enabled: false },
+      a2a: { enabled: false },
+      relay: { enabled: false, url: '' },
+      sync: { enabled: false },
+    }
+    : {
+      tailscale: { enabled: tailscale, ...(args.tailscaleAuthKey ? { authKeyFile: args.tailscaleAuthKey } : {}) },
+      ssh: { enabled: tailscale },
+      a2a: { enabled: tailscale },
+      relay: { enabled: relay, url: relay ? (args.relayUrl || '') : '' },
+      sync: { enabled: true },
+    };
+  return {
+    schemaVersion: 1,
+    mmcasVersion: readVersion(args.base),
+    role,
+    mode,
+    transport,
+    repo,
+    secretsDir,
+    needsAdmin: tailscale,
+    trial: mode === 'solo' ? { workspace: args.trialWorkspace } : null,
+    steps,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export function writePlanAtomic(file, plan) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  writeFileSync(temp, JSON.stringify(plan, null, 2) + '\n');
+  renameSync(temp, file);
+  return file;
+}
+
+export function readPlan(base) {
+  const file = path.join(base, 'config', 'install-plan.json');
+  if (!existsSync(file)) throw new Error(`缺少安装计划：${file}；请先运行 MMCAS-Install.bat`);
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
 export function readInvite(args) {
   if (!args.invite) return null;
   const info = readKeyBundle(args.invite);
@@ -337,7 +398,8 @@ async function main() {
   args.apiKey = apiKeyInfo ? apiKeyInfo.key : null;
 
   const checked = await preflight(args);
-  if (args.json) {
+  const deferJson = args.json && (args.planOnly || args.apply);
+  if (args.json && !deferJson) {
     process.stdout.write(JSON.stringify({
       ok: checked.ok,
       stage: 'preflight',
@@ -346,15 +408,47 @@ async function main() {
       counts: checked.counts,
       results: checked.results,
     }, null, 2) + '\n');
-  } else {
+  } else if (!args.json) {
     printResults(checked.results);
   }
   if (!checked.ok) {
-    if (!args.json) console.error('\n预检未通过：请按上面的 fix 处理后重试。');
+    if (args.json) {
+      process.stdout.write(JSON.stringify({ ok: false, stage: 'preflight', counts: checked.counts, results: checked.results }, null, 2) + '\n');
+    } else {
+      console.error('\n预检未通过：请按上面的 fix 处理后重试。');
+    }
     process.exit(1);
   }
-  // Later phases extend this pipeline: onboarding -> plan -> apply.
-  if (!args.json) console.log('\n预检通过。');
+  let invite = null;
+  if (args.invite && args.mode === 'team') {
+    try { invite = readInvite(args); } catch (error) {
+      console.error(`[mmcas] ${error.message}`);
+      process.exit(2);
+    }
+  }
+  const planFile = path.join(args.base, 'config', 'install-plan.json');
+  if (args.apply) {
+    // Task 4.7 replaces this branch with applyPlan().
+    try { readPlan(args.base); } catch (error) {
+      console.error(`[mmcas] ${error.message}`);
+      process.exit(2);
+    }
+    if (!args.json) console.log('\n安装计划已读取（apply 将在后续阶段实现）。');
+    process.exit(0);
+  }
+  const plan = buildPlan(args, { invite });
+  if (args.planOnly) {
+    writePlanAtomic(planFile, plan);
+    if (args.json) {
+      process.stdout.write(JSON.stringify({ ok: true, stage: 'plan', planPath: planFile, plan }, null, 2) + '\n');
+    } else {
+      console.log(`\n安装计划已写入：${planFile}`);
+    }
+    process.exit(0);
+  }
+  // Normal run: Task 4.7 will write the plan and apply it.
+  writePlanAtomic(planFile, plan);
+  if (!args.json) console.log('\n预检通过，安装计划已写入（apply 将在后续阶段实现）。');
   process.exit(0);
 }
 
