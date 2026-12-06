@@ -83,11 +83,11 @@ console.log('\n[WZ4] 预检：假 dsh 通过');
   }, { env });
   check('WZ4 ok', result.ok === true, JSON.stringify(result.counts));
   check('WZ4 dsh-cli ok', result.results.some((item) => item.id === 'dsh-cli' && item.level === 'ok'), JSON.stringify(result.results));
-  const cli = run(['--role', 'coder', '--mode', 'solo', '--non-interactive', '--json', '--base', ROOT,
+  const cli = run(['--role', 'coder', '--mode', 'solo', '--non-interactive', '--json', '--plan-only', '--base', ROOT,
     '--mmcas-home', path.join(ROOT, 'home'), '--dsh-home', path.join(ROOT, 'dsh')], env);
   let json = null;
   try { json = JSON.parse(cli.stdout); } catch {}
-  check('WZ4 CLI --json 预检', cli.status === 0 && json && json.stage === 'preflight' && json.ok === true, (cli.stderr || cli.stdout || '').slice(0, 200));
+  check('WZ4 CLI --json 预检', cli.status === 0 && json && json.stage === 'plan' && json.ok === true, (cli.stderr || cli.stdout || '').slice(0, 200));
 }
 
 console.log('\n[WZ5] 预检：缺 dsh 需要用户操作');
@@ -128,7 +128,9 @@ console.log('\n[WZ6] 角色/模式/传输选择');
     LOCALAPPDATA: path.join(ROOT, 'empty-local'),
     MMCAS_DSH_HOME: path.join(ROOT, 'dsh'),
   };
-  const baseArgs = ['--role', 'coder', '--non-interactive', '--json', '--base', ROOT,
+  const keyFile = path.join(ROOT, 'wz6-key.txt');
+  writeFileSync(keyFile, 'sk-test-wz6\n');
+  const baseArgs = ['--role', 'coder', '--non-interactive', '--json', '--plan-only', '--api-key-file', keyFile, '--base', ROOT,
     '--mmcas-home', path.join(ROOT, 'home'), '--dsh-home', path.join(ROOT, 'dsh')];
   const solo = run(['--mode', 'solo', ...baseArgs], env);
   check('WZ6 solo 无 transport 通过', solo.status === 0, (solo.stderr || solo.stdout || '').slice(0, 160));

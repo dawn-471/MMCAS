@@ -74,7 +74,7 @@ console.log('\n[WA4] key 不出现在日志');
 {
   const bin = path.join(ROOT, 'bin');
   const cli = spawnSync(process.execPath, [CLI, '--role', 'coder', '--mode', 'team', '--transport', 'github-only',
-    '--repo', 'git@example.com:team/ws.git', '--api-key-file', keyFile, '--non-interactive', '--json',
+    '--repo', 'git@example.com:team/ws.git', '--api-key-file', keyFile, '--non-interactive', '--json', '--plan-only',
     '--base', ROOT, '--mmcas-home', home, '--dsh-home', path.join(ROOT, 'dsh')], {
     encoding: 'utf8',
     env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, MMCAS_DSH_HOME: path.join(ROOT, 'dsh') },
