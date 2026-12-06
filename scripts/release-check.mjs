@@ -83,7 +83,8 @@ export function collectReleaseChecks({ root = process.cwd(), tag = '', zip = '',
   if (git) {
     let expectedCommit = '';
     const target = tag || 'HEAD';
-    const commit = spawnSync('git', ['rev-parse', '--short', target], { cwd: base, encoding: 'utf8' });
+    const revision = tag ? `${tag}^{commit}` : 'HEAD';
+    const commit = spawnSync('git', ['rev-parse', '--short', revision], { cwd: base, encoding: 'utf8' });
     if (commit.status === 0) expectedCommit = String(commit.stdout || '').trim();
     if (!manifest) add('fail', 'manifest-commit', 'build-manifest.json missing');
     else if (!expectedCommit) add('fail', 'manifest-commit', `cannot resolve commit for ${target}`);
