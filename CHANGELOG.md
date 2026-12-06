@@ -2,6 +2,40 @@
 
 自 v1.6.0 起，本项目采用「版本主题 + 本地回归 + 真实环境验收」双轨记录：本地回归项合入时勾选，真实设备/真实链路项单独记录在 `docs/v1.8-acceptance.md`，未完成项不勾选。
 
+## v2.0.0 — 2026-12-06
+
+> 公开发布、零凭据、首启向导、doctor 自检、CI 自动发布。旧角色定制包不再支持。
+
+### 新增
+
+- **通用安装包**：每个 tag 只发布 `MMCAS-<version>-universal.zip`，安装包内零凭据；`verify-public-package` + gitleaks 双重验尸。
+- **首启向导**：`wizard.mjs` 支持 `team|solo`、邀请包/手动 deploy key、API key、安装计划、apply 与断点续跑；`MMCAS-Install.bat` 两阶段启动，仅在需要 Tailscale/SSH 时提权。
+- **面板试用（solo）**：`MMCAS-Trial.bat` 安装面板 + 本地演示工作区，无 API key/UAC/同步/专家/A2A。
+- **运行时密钥库**：`%LOCALAPPDATA%\mmcas\secrets\<role>`，原子写 + `icacls` 收紧；`pkg/secrets` 在安装目录内被拒绝。
+- **邀请码运行时导入**：部署者 `keybundle create` 生成一次性邀请包 + 码，成员向导导入；邀请码不入日志/计划/安装包。
+- **doctor 重构**：`doctor-lib.mjs` + `--json` + `--mode team|solo` + `--fix` 安全修复；新增 node-version/install-layout/secrets-dir/workspace-remote/transport/provider-key 检查。
+- **`mmcas` CLI**：`setup/trial/doctor/repair/invite/update/version`，安装后加入用户 PATH。
+- **CI/Release**：`windows-latest` 测试 → 打包 → 验尸 → gitleaks；tag 自动上传 zip + sha256。
+- **文档**：install/invite/trial/upgrade/security/release、v2.0 基线与验收记录。
+
+### 变更
+
+- **Node 24 LTS**：随包 Node 从 22 升级到 24（>=24.9.0，DSH CLI 要求）；doctor 低于 24.9.0 直接 FAIL。
+- **setup 两阶段**：先解压 Node + `wizard --plan-only`，按 `needsAdmin` 决定是否提权；elevated 阶段只执行系统步骤并复用已落地的 secrets。
+- **provider key**：`switch-provider` 支持 `--api-key-file`，通过 dsh `.credentials.yaml` 的 `MMCAS_PROVIDER_KEY` 引用；`providers.yaml` 只保留占位符。
+- **A2A token**：安装时生成 per-device token，`members.json` 只存 SHA-256 哈希。
+
+### 移除
+
+- 旧角色定制包（`pack.mjs --role coder|writer|modeler` / `--edition team`）与 `pkg/secrets` 安装布局；v2.0 安装器直接拒绝旧包。
+- `pack.mjs` 从 `%LOCALAPPDATA%\mmcas` 读取并注入 deploy key / Tailscale auth key / API key / A2A token 的路径。
+
+### 兼容
+
+- workspace 数据格式（任务卡 v5、memory、notices、team.json）不变，但安装方式必须换成 universal 包。
+- DSH 兼容范围保持 `>=0.2.1-rc.3 <0.3.0`；0.3+ 明确拒绝。
+- 旧 `a2a-tokens.json` / per-role token 映射继续兼容一个版本。
+
 ## v1.8.1 — 2026-12-06
 
 > 汇总 v1.7（角色平权与 superagent 对齐）、v1.8（产品化）与 v1.8.1（缺口收口）。代码与本地回归完成；真实三端验收待做。
