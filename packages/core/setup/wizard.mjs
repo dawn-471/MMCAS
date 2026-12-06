@@ -8,7 +8,7 @@
  *
  * Exit codes: 0 success, 1 needs user action (DSH/admin/key), 2 invalid args.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -451,6 +451,39 @@ function writeLaunchers(base, mode, role) {
   }
 }
 
+function bundledNode(base) {
+  const flat = path.join(base, 'pkg', 'node', 'node.exe');
+  if (existsSync(flat)) return flat;
+  try {
+    const dirs = readdirSync(path.join(base, 'pkg', 'node'), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith('node-'));
+    if (dirs.length) {
+      const candidate = path.join(base, 'pkg', 'node', dirs[0].name, 'node.exe');
+      if (existsSync(candidate)) return candidate;
+    }
+  } catch {}
+  return 'node';
+}
+
+function installCliEntry(base, mmcasHome, env) {
+  const binDir = path.join(mmcasHome, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const cliJs = path.join(base, 'pkg', 'core', 'mmcas.mjs');
+  const nodeExe = bundledNode(base);
+  writeFileSync(path.join(binDir, 'mmcas.bat'), `@echo off\r\n"${nodeExe}" "${cliJs}" %*\r\n`);
+  if (process.platform !== 'win32' || env.MMCAS_NO_PATH === '1') return;
+  const script = [
+    `$binDir = '${binDir.replace(/'/g, "''")}'`,
+    "$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')",
+    "if (-not $userPath) { $userPath = '' }",
+    "$parts = @($userPath -split ';' | Where-Object { $_ -ne '' })",
+    '$exists = $false',
+    'foreach ($part in $parts) { if ($part.TrimEnd(\'\\\') -ieq $binDir.TrimEnd(\'\\\')) { $exists = $true } }',
+    'if (-not $exists) { [Environment]::SetEnvironmentVariable(\'Path\', ((@($parts) + $binDir) -join \';\'), \'User\') }',
+  ].join('; ');
+  spawnSync('powershell', ['-NoProfile', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+}
+
 function createDesktopShortcut(base, mode, env) {
   if (env.MMCAS_NO_SHORTCUT === '1' || process.platform !== 'win32') return;
   const target = path.join(base, mode === 'solo' ? 'MMCAS-Trial.bat' : 'MMCAS-Agent.bat');
@@ -629,6 +662,7 @@ export async function applyPlan(plan, args, options = {}) {
   }
 
   writeLaunchers(base, plan.mode, role);
+  installCliEntry(base, mmcasHome, env);
   createDesktopShortcut(base, plan.mode, env);
 
   const checked = await runChecks({

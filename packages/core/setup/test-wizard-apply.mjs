@@ -32,6 +32,7 @@ const ENV = {
   ...process.env,
   PATH: BIN + path.delimiter + process.env.PATH,
   MMCAS_NO_SHORTCUT: '1',
+  MMCAS_NO_PATH: '1',
 };
 
 function makeBase(name) {
@@ -106,6 +107,7 @@ console.log('\n[AP1] solo 面板试用 apply');
   check('AP1 Trial 使用随包 Node', /pkg\\node/.test(readFileSync(path.join(base, 'MMCAS-Trial.bat'), 'utf8')));
   check('AP1 生成 doctor 启动器', existsSync(path.join(base, 'MMCAS-doctor.bat')));
   check('AP1 doctor 使用随包 Node', /pkg\\node/.test(readFileSync(path.join(base, 'MMCAS-doctor.bat'), 'utf8')));
+  check('AP1 安装 mmcas 命令入口', existsSync(path.join(home, 'bin', 'mmcas.bat')));
   check('AP1 不生成 Agent 启动器', !existsSync(path.join(base, 'MMCAS-Agent.bat')));
   const applied = JSON.parse(readFileSync(path.join(base, 'config', 'install-plan.json'), 'utf8'));
   check('AP1 写 appliedAt', typeof applied.appliedAt === 'string' && !Number.isNaN(Date.parse(applied.appliedAt)), applied.appliedAt);
