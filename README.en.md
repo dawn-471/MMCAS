@@ -27,7 +27,7 @@ v2.0 also offers **panel trial (solo)**: installs only the dsh panel plus a loca
 
 ### 2. I am a team member
 
-1. Get the **invite bundle JSON + one-time code** from your captain.
+1. Get the **invite bundle JSON + invite code** from your captain.
 2. Unzip the universal package and run **`MMCAS-Install.bat`**.
 3. Choose `team`, enter your role, invite bundle and code; provide a model API key if requested.
 4. UAC appears only for Tailscale/SSH transports; `github-only` needs none.
@@ -35,7 +35,7 @@ v2.0 also offers **panel trial (solo)**: installs only the dsh panel plus a loca
 ### 3. I am the captain / deployer
 
 1. Prepare a private git workspace repository.
-2. Generate a one-time invite bundle and code with `keybundle` (see [docs/invite.md](docs/invite.md)).
+2. Generate an encrypted, time-limited invite bundle and code with `keybundle` (see [docs/invite.md](docs/invite.md)).
 3. Send the universal zip, the bundle, and the code through separate channels.
 4. Ask members to run `MMCAS-doctor.bat` after installation.
 
@@ -45,8 +45,9 @@ v2.0 also offers **panel trial (solo)**: installs only the dsh panel plus a loca
 |---|---|
 | OS | Windows 10/11 x64 |
 | Disk | ~500 MB (bundled Node 24 / PortableGit / Tailscale / uv) |
-| DSH | Official DeepSeek Harness CLI or desktop, `>=0.2.1-rc.3 <0.3.0` |
+| DSH | Official DeepSeek Harness **CLI** (`dsh` command used by `MMCAS-Trial`/`MMCAS-Agent`), `>=0.2.1-rc.3 <0.3.0`; desktop users must launch it themselves with `DSH_HOME` |
 | Node | Bundled Node 24 LTS (>=24.9.0, required by the DSH CLI) |
+| Git / uv / pnpm | Git and uv are bundled; pnpm 11 is prepared by setup via corepack/npm (network required) |
 | Network | git remote for team mode; Tailscale/relay networks only for those transports |
 
 ## Verify after install
@@ -68,7 +69,7 @@ mmcas doctor --json
 - The package contains **no** `pkg/secrets`, deploy key, auth key, API key, or A2A token.
 - Team credentials live in `%LOCALAPPDATA%\mmcas\secrets\<role>\`, ACL-restricted to the current user + SYSTEM.
 - Model API keys are referenced by dsh `.credentials.yaml` (`MMCAS_PROVIDER_KEY`), never written back to `providers.yaml`.
-- Invite codes are one-time and time-limited; wrong/expired bundles write no secrets.
+- Invite codes are encrypted, time-limited and revocable; there is no server-side single-use state, so manage one bundle per device. Wrong/expired bundles write no secrets.
 - See [docs/security.md](docs/security.md) for incident handling.
 
 ## Features

@@ -2,12 +2,23 @@
 
 > 只支持 Windows 10/11 x64。安装包为 `MMCAS-<version>-universal.zip`，零凭据。
 
+## 0. 环境要求
+
+| 组件 | 提供方式 |
+|---|---|
+| Node.js 24（>=24.9.0） | 随包 `pkg/node.zip`，启动器自动解压 |
+| Git | 随包 `pkg/portablegit.exe`，自动解压到 `pkg/git` |
+| uv | 随包 `pkg/uv.zip`（环境同步用） |
+| pnpm 11 | setup 通过 Node 自带 corepack 或 npm 准备（需要网络） |
+| DSH | 用户自行安装官方 CLI，`>=0.2.1-rc.3 <0.3.0`；`MMCAS-Trial`/`MMCAS-Agent` 使用 `dsh` 命令 |
+| Tailscale/OpenSSH | 仅 tailscale/SSH 传输方案；setup 在 UAC 阶段安装 |
+
 ## 1. 选择安装路径
 
 | 我想… | 入口 | 需要 |
 |---|---|---|
 | 只看面板 | `MMCAS-Trial.bat` | 无 API key / 无 UAC / 无 Tailscale |
-| 加入小队 | `MMCAS-Install.bat` → `team` | 邀请包 + 一次性邀请码；模型 API key |
+| 加入小队 | `MMCAS-Install.bat` → `team` | 邀请包 + 邀请码（加密/TTL/可吊销）；模型 API key 可随邀请包提供 |
 | 部署小队 | 先生成邀请包 | 私有工作区仓；见 [invite.md](invite.md) |
 
 ## 2. 解压与启动
@@ -18,7 +29,7 @@
 
 首次启动会：
 
-1. 解压随包 Node 24；
+1. 解压随包 Node 24 / PortableGit / uv，并准备 pnpm；
 2. 运行 `wizard.mjs --plan-only` 生成 `config/install-plan.json`；
 3. `needsAdmin=false` → 直接 apply；`needsAdmin=true` → 弹一次 UAC，执行 Tailscale/SSH/防火墙/自启，再 apply。
 

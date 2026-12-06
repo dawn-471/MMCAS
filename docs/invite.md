@@ -1,4 +1,4 @@
-# 邀请包与一次性邀请码
+# 邀请包与邀请码
 
 > 路径：部署者生成 → 成员导入。邀请包和邀请码**分开传递**，都不进入安装 zip。
 
@@ -25,7 +25,7 @@ node packages/core/team/keybundle.mjs create \
 输出 JSON 中：
 
 - `file`：邀请包路径；
-- `code`：一次性邀请码（只显示这一次，不要写进任何日志/仓库/聊天群公告）；
+- `code`：邀请码（生成时显示一次，不要写进任何日志/仓库/聊天群公告）；
 - `expiresAt`：过期时间。
 
 4. 把 `invite-coder.json` 与 `code` 通过不同渠道分别发给成员。
@@ -40,7 +40,7 @@ MMCAS-Install.bat
 
 - 本机角色：`modeler|coder|writer`
 - 邀请包路径
-- 一次性邀请码
+- 邀请码
 
 或非交互：
 
@@ -61,7 +61,7 @@ node pkg/core/setup/wizard.mjs --base . --role coder --mode team \
 - 邀请码错误或邀请包损坏：安装失败，**不写任何 secrets**；向部署者重新生成。
 - 邀请包默认 72 小时过期，可用 `--ttl-hours` 调整（1–168）。
 - 成员退出：部署者吊销 deploy key / Tailscale auth key / API key，并删除对应 `members.json` 条目。
-- 邀请码是一次性的：一个包只应交付一台设备；重复使用不会被服务端接受。
+- 邀请码采用 **加密 + TTL + 可吊销**，当前实现没有服务端一次性状态：同一包/码在过期前可被重复导入，请按“一个包对应一台设备”管理并在成员退出后吊销相关 key。
 
 ## 安全要求
 

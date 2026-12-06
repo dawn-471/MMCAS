@@ -12,7 +12,7 @@
 - **首启向导**：`wizard.mjs` 支持 `team|solo`、邀请包/手动 deploy key、API key、安装计划、apply 与断点续跑；`MMCAS-Install.bat` 两阶段启动，仅在需要 Tailscale/SSH 时提权。
 - **面板试用（solo）**：`MMCAS-Trial.bat` 安装面板 + 本地演示工作区，无 API key/UAC/同步/专家/A2A。
 - **运行时密钥库**：`%LOCALAPPDATA%\mmcas\secrets\<role>`，原子写 + `icacls` 收紧；`pkg/secrets` 在安装目录内被拒绝。
-- **邀请码运行时导入**：部署者 `keybundle create` 生成一次性邀请包 + 码，成员向导导入；邀请码不入日志/计划/安装包。
+- **邀请码运行时导入**：部署者 `keybundle create` 生成加密邀请包 + 码（TTL + 可吊销；当前无服务端一次性状态），成员向导导入；邀请码不入日志/计划/安装包。
 - **doctor 重构**：`doctor-lib.mjs` + `--json` + `--mode team|solo` + `--fix` 安全修复；新增 node-version/install-layout/secrets-dir/workspace-remote/transport/provider-key 检查。
 - **`mmcas` CLI**：`setup/trial/doctor/repair/invite/update/version`，安装后加入用户 PATH。
 - **CI/Release**：`windows-latest` 测试 → 打包 → 验尸 → gitleaks；tag 自动上传 zip + sha256。

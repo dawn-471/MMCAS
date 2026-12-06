@@ -1,7 +1,7 @@
 # Roadmap
 
 > 本文件与 GitHub 的 [Milestones](https://github.com/dawn-471/MMCAS/milestones) / Issues 同步维护。
-> 当前版本：**v1.8.1（2026-12-06 / tag `v1.8.1`）**；汇总 v1.7 角色平权、v1.8 产品化与 v1.8.1 缺口收口（见 `CHANGELOG.md` 与 `docs/v1.8.1-gap-closure-plan.md`）。本地回归全绿；实机 Tailnet / relay / 角色切换 / 专家真实调用待完成；专家费用标定不再作为验收项。
+> 当前版本：**v2.0.0（2026-12-06 / tag `v2.0.0`）**；公开发布零凭据 universal 安装包、首启向导、运行时密钥库、doctor 自检、`mmcas` CLI 与 CI/Release。旧角色定制包不再支持（见 `CHANGELOG.md`、`docs/install.md`、`docs/v2.0-acceptance.md`）。本地回归全绿；真实 Tailnet/SSH/relay 三端与 GitHub Actions 运行待验收。
 
 ## v1.3 · dsh 0.2.1 适配（已发布，2026-10-29 / tag `v1.3.0`）
 

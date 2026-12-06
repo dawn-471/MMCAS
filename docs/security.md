@@ -37,7 +37,7 @@ icacls "$env:LOCALAPPDATA\mmcas\secrets\coder"
 
 ## 邀请码 TTL 与吊销
 
-- 默认 72 小时，最大 7 天；一次性使用。
+- 默认 72 小时，最大 7 天；加密 + TTL + 可吊销。当前没有服务端一次性状态，请按“一包一设备”管理。
 - 错误/过期邀请包不落 secrets。
 - 成员退出：吊销 deploy key、Tailscale auth key、API key，删除 `members.json` 条目与 A2A token 哈希。
 

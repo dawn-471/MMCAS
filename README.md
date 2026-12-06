@@ -27,7 +27,7 @@ v2.0 另外提供 **面板试用（solo / trial）**：只安装 dsh 面板 + �
 
 ### 2. 小队成员
 
-1. 向队长/部署者索取 **邀请包 JSON + 一次性邀请码**。
+1. 向队长/部署者索取 **邀请包 JSON + 邀请码**。
 2. 解压 universal zip，双击 **`MMCAS-Install.bat`**。
 3. 向导选择 `team`，输入角色、邀请包与邀请码；按需填写模型 API key。
 4. 只有 Tailscale/SSH 方案才会弹一次 UAC；`github-only` 不弹。
@@ -35,7 +35,7 @@ v2.0 另外提供 **面板试用（solo / trial）**：只安装 dsh 面板 + �
 ### 3. 队长 / 部署者
 
 1. 准备一个私有 git 工作区仓（GitHub 或其他可达 remote）。
-2. 用 `keybundle` 生成一次性邀请包与邀请码（见 [docs/invite.md](docs/invite.md)）。
+2. 用 `keybundle` 生成加密、带 TTL、可吊销的邀请包与邀请码（见 [docs/invite.md](docs/invite.md)）。
 3. 把 `MMCAS-<version>-universal.zip`、邀请包、邀请码分别发给成员。
 4. 成员安装完成后用 `MMCAS-doctor.bat` 验收。
 
@@ -45,8 +45,9 @@ v2.0 另外提供 **面板试用（solo / trial）**：只安装 dsh 面板 + �
 |---|---|
 | 操作系统 | Windows 10/11 x64（v2.0 不支持 Linux/macOS） |
 | 磁盘 | 约 500 MB（含随包 Node 24 / PortableGit / Tailscale / uv） |
-| DSH | 官方 DeepSeek Harness CLI 或桌面端，`>=0.2.1-rc.3 <0.3.0` |
+| DSH | 官方 DeepSeek Harness **CLI**（`MMCAS-Trial`/`MMCAS-Agent` 使用 `dsh` 命令），`>=0.2.1-rc.3 <0.3.0`；桌面端需自行启动并设置 `DSH_HOME` |
 | Node | 随包 Node 24 LTS（>=24.9.0，DSH CLI 要求） |
+| Git / uv / pnpm | Git 与 uv 随包；pnpm 11 由 setup 通过 corepack/npm 准备（需要网络） |
 | 网络 | team 模式需要访问 git remote；tailscale/relay 方案另需对应网络 |
 
 ## 安装后验证
@@ -68,7 +69,7 @@ mmcas doctor --json
 - 安装包内**没有** `pkg/secrets`、deploy key、auth key、API key 或 A2A token。
 - 团队凭据统一存放在 `%LOCALAPPDATA%\mmcas\secrets\<role>\`，安装时用 `icacls` 收紧为当前用户 + SYSTEM。
 - 模型 API key 通过 dsh `.credentials.yaml` 的 `MMCAS_PROVIDER_KEY` 引用，不写回 `providers.yaml` 明文。
-- 邀请码是一次性的、有 TTL；错误/过期邀请包不会落任何 secrets。
+- 邀请码加密、带 TTL、可吊销；当前没有服务端一次性状态，请按“一包一设备”管理。错误/过期邀请包不会落任何 secrets。
 - 发现泄露请按 [docs/security.md](docs/security.md) 处置。
 
 ## 功能特性
