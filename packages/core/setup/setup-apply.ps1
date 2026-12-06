@@ -88,6 +88,43 @@ try {
     }
   }
 
+  $shell = New-Object -ComObject WScript.Shell
+  $startup = [Environment]::GetFolderPath('Startup')
+  $desktop = [Environment]::GetFolderPath('Desktop')
+  $agent = Join-Path $root 'MMCAS-Agent.bat'
+  $trial = Join-Path $root 'MMCAS-Trial.bat'
+  $teamLink = Join-Path $desktop 'MMCAS-Agent.lnk'
+  $trialLink = Join-Path $desktop 'MMCAS-Trial.lnk'
+  foreach ($old in @($teamLink, $trialLink)) {
+    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force }
+  }
+  if ($mode -eq 'solo') {
+    if (Test-Path -LiteralPath $trial) {
+      $shortcut = $shell.CreateShortcut($trialLink)
+      $shortcut.TargetPath = $trial
+      $shortcut.WorkingDirectory = $root
+      $shortcut.Save()
+      Write-Log 'Created MMCAS-Trial desktop shortcut'
+    }
+    $oldStartup = Join-Path $startup 'MMCAS-Sync.lnk'
+    if (Test-Path -LiteralPath $oldStartup) { Remove-Item -LiteralPath $oldStartup -Force }
+  } else {
+    if (Test-Path -LiteralPath $agent) {
+      $shortcut = $shell.CreateShortcut($teamLink)
+      $shortcut.TargetPath = $agent
+      $shortcut.WorkingDirectory = $root
+      $shortcut.Save()
+      Write-Log 'Created MMCAS-Agent desktop shortcut'
+    }
+    $startupLink = Join-Path $startup 'MMCAS-Agent.lnk'
+    $startupShortcut = $shell.CreateShortcut($startupLink)
+    $startupShortcut.TargetPath = $agent
+    $startupShortcut.WorkingDirectory = $root
+    $startupShortcut.WindowStyle = 7
+    $startupShortcut.Save()
+    Write-Log 'Installed startup shortcut'
+  }
+
   Write-Log 'System setup steps complete'
   exit 0
 } catch {

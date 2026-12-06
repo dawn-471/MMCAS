@@ -101,6 +101,18 @@ console.log('\n[SB3] elevated 缺计划');
   check('SB3 提示先运行 Install', /Run MMCAS-Install\.bat first/i.test(output), output.slice(0, 300));
 }
 
+console.log('\n[SB4] 帮助与启动器');
+{
+  const dir = path.join(ROOT, 'help');
+  mkdirSync(dir, { recursive: true });
+  for (const name of ['setup.bat', 'MMCAS-Install.bat', 'MMCAS-Trial.bat', 'MMCAS-doctor.bat', 'MMCAS-Agent.bat']) {
+    copyFileSync(path.join(HERE, name), path.join(dir, name));
+    const result = runBat(dir, name, ['--help']);
+    const output = (result.stdout || '') + (result.stderr || '');
+    check(`SB4 ${name} --help`, result.status === 0 && /MMCAS/.test(output), `${result.status} ${output.slice(0, 120)}`);
+  }
+}
+
 rmSync(ROOT, { recursive: true, force: true });
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 if (fail) process.exit(1);
