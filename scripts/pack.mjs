@@ -59,7 +59,7 @@ function copy(rel, destRel = rel) {
 
 // core modules
 const coreFiles = [
-  'sync/sync-daemon.mjs', 'write-config.mjs', 'write-role-presets.mjs', 'switch-role.mjs',
+  'mmcas.mjs', 'sync/sync-daemon.mjs', 'write-config.mjs', 'write-role-presets.mjs', 'switch-role.mjs',
   'profile-patch.mjs', 'standard-preset-021.yml', 'register-workspace.mjs', 'switch-provider.mjs',
   'panel/panel.mjs', 'taskcard/taskcard.mjs', 'taskcard/stage.mjs',
   'team/team.mjs', 'team/transport.mjs', 'team/members.mjs', 'team/invites.mjs', 'team/keybundle.mjs', 'team/relay.mjs',
@@ -76,7 +76,7 @@ const setupFiles = [
   'setup/MMCAS-Agent.bat', 'setup/doctor.mjs', 'setup/doctor.bat', 'setup/diagnose.bat',
   'setup/enable-a2a.ps1', 'setup/enable-ssh.ps1', 'setup/init-relay.ps1', 'setup/update-ssh-command.mjs',
   'setup/sshd_config.template', 'setup/fix-ssh.bat', 'setup/start-sync.bat', 'setup/start-agent.bat',
-  'setup/start-desktop.bat', 'setup/start-panel.bat', 'setup/start-bridge.bat',
+  'setup/start-desktop.bat', 'setup/start-panel.bat', 'setup/start-bridge.bat', 'setup/mmcas.bat',
 ];
 for (const file of setupFiles) copy(`packages/core/${file}`, `core/${file}`);
 

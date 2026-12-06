@@ -76,6 +76,13 @@ console.log('\n[CL5] mmcas.bat 入口');
   check('CL5 bat version', result.status === 0 && /2\.0\.0/.test((result.stdout || '') + (result.stderr || '')), `${result.status} ${(result.stdout || '').slice(0, 120)}`);
 }
 
+console.log('\n[CL6] PATH 安装脚本静态检查');
+{
+  const ps1 = readFileSync(path.join(HERE, 'setup', 'setup-apply.ps1'), 'utf8');
+  check('CL6 写 mmcas.bat', /mmcas\.bat/i.test(ps1) && /bin/i.test(ps1));
+  check('CL6 加入用户 PATH', /SetEnvironmentVariable\('Path'|SetEnvironmentVariable\("Path"|EnvironmentVariableTarget\]::User/i.test(ps1), ps1.slice(0, 120));
+}
+
 rmSync(ROOT, { recursive: true, force: true });
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 if (fail) process.exit(1);

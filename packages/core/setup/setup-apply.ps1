@@ -125,6 +125,25 @@ try {
     Write-Log 'Installed startup shortcut'
   }
 
+  $binDir = Join-Path $mmcasHome 'bin'
+  New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+  $cliBat = Join-Path $binDir 'mmcas.bat'
+  $cliJs = Join-Path $root 'pkg\core\mmcas.mjs'
+  $cliContent = "@echo off`r`nnode `"$cliJs`" %*`r`n"
+  Set-Content -LiteralPath $cliBat -Value $cliContent -Encoding ASCII
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  if (-not $userPath) { $userPath = '' }
+  $parts = @($userPath -split ';' | Where-Object { $_ -ne '' })
+  $already = $false
+  foreach ($part in $parts) {
+    if ($part.TrimEnd('\') -ieq $binDir.TrimEnd('\')) { $already = $true }
+  }
+  if (-not $already) {
+    $newPath = (@($parts) + $binDir) -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+    Write-Log ("Added to user PATH: " + $binDir)
+  }
+
   Write-Log 'System setup steps complete'
   exit 0
 } catch {
