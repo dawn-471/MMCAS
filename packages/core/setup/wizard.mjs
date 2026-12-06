@@ -10,6 +10,7 @@
  */
 import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { createInterface } from 'node:readline/promises';
@@ -335,6 +336,32 @@ export function writeTrialTeamJson(dir, role) {
   return file;
 }
 
+export function writeA2AToken(mmcasHome, role, workspace) {
+  mkdirSync(mmcasHome, { recursive: true });
+  const file = path.join(mmcasHome, 'a2a-token.txt');
+  let token = '';
+  try { token = readFileSync(file, 'utf8').trim(); } catch {}
+  if (!token || token.length < 32) {
+    token = randomBytes(32).toString('base64url');
+    writeFileSync(file, token + '\n', { mode: 0o600 });
+    applyWindowsAcl(mmcasHome);
+  }
+  const membersFile = path.join(workspace || '', 'members.json');
+  if (workspace && existsSync(membersFile)) {
+    try {
+      const data = JSON.parse(readFileSync(membersFile, 'utf8'));
+      if (data && Array.isArray(data.members)) {
+        const target = data.members.find((member) => member && member.role === role);
+        if (target) {
+          target.a2aTokenHash = createHash('sha256').update(token).digest('hex');
+          writeFileSync(membersFile, JSON.stringify(data, null, 2) + '\n');
+        }
+      }
+    } catch {}
+  }
+  return token;
+}
+
 function trialWorkspaceSource(base) {
   const packaged = path.join(base, 'pkg', 'core', 'demo', 'trial-workspace');
   if (existsSync(packaged)) return packaged;
@@ -557,6 +584,8 @@ export async function applyPlan(plan, args, options = {}) {
         throw new Error(`switch-provider 失败：${provider.error?.message || provider.stderr || provider.stdout || `exit ${provider.status}`}`);
       }
     }
+
+    if (plan.steps?.a2a?.enabled) writeA2AToken(mmcasHome, role, workspace);
   }
 
   writeLaunchers(base, plan.mode, role);

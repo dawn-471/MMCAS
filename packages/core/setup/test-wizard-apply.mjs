@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeA2AToken } from './wizard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..', '..');
@@ -153,6 +155,33 @@ console.log('\n[AP2] team apply（本地 bare repo）');
   check('AP2 doctor 0 fail', json && json.doctor && json.doctor.counts && json.doctor.counts.fail === 0, JSON.stringify(json && json.doctor && json.doctor.counts));
   const applied = JSON.parse(readFileSync(path.join(base, 'config', 'install-plan.json'), 'utf8'));
   check('AP2 写 appliedAt', typeof applied.appliedAt === 'string');
+}
+
+console.log('\n[AP3] per-device A2A token');
+{
+  const base = path.join(ROOT, 'team');
+  const home = path.join(base, '..', 'team-home');
+  const tokenFile = path.join(home, 'a2a-token.txt');
+  check('AP3 token 落盘', existsSync(tokenFile));
+  const token1 = readFileSync(tokenFile, 'utf8').trim();
+  check('AP3 token 长度 >=32', token1.length >= 32, `${token1.length}`);
+  const plan = JSON.parse(readFileSync(path.join(base, 'config', 'install-plan.json'), 'utf8'));
+  const again = runApply(base, plan, ['--generate-deploy-key']);
+  check('AP3 二次 apply 成功', again.status === 0, (again.stderr || again.stdout || '').slice(0, 200));
+  const token2 = readFileSync(tokenFile, 'utf8').trim();
+  check('AP3 二次不换 token', token2 === token1);
+
+  const membersFile = path.join(base, 'workspace', 'members.json');
+  writeFileSync(membersFile, JSON.stringify({ version: 1, members: [{ device: 'test-device', person: 'T', role: 'coder', status: 'claimed' }] }, null, 2));
+  const withMembers = runApply(base, plan, ['--generate-deploy-key']);
+  check('AP3 带 members 二次 apply', withMembers.status === 0, (withMembers.stderr || withMembers.stdout || '').slice(0, 200));
+  const members = JSON.parse(readFileSync(membersFile, 'utf8'));
+  check('AP3 members.a2aTokenHash 更新', members.members[0].a2aTokenHash === createHash('sha256').update(token1).digest('hex'), members.members[0].a2aTokenHash);
+
+  const tokenA = writeA2AToken(path.join(ROOT, 'token-home-a'), 'coder', path.join(ROOT, 'token-ws-a'));
+  const tokenB = writeA2AToken(path.join(ROOT, 'token-home-b'), 'writer', path.join(ROOT, 'token-ws-b'));
+  check('AP3 不同 role 不同 token', tokenA !== tokenB && tokenA.length >= 32 && tokenB.length >= 32);
+  check('AP3 不写安装目录', !existsSync(path.join(base, 'pkg', 'a2a-token.txt')));
 }
 
 rmSync(ROOT, { recursive: true, force: true });
