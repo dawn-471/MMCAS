@@ -128,22 +128,23 @@ git 保底：冲突永不静默丢失，冲突文件由人类裁决。
   - `packages/coder`：数值计算、优化求解、并行/长任务队列、可视化。
   - `packages/writer`：论文写作、图表规范、排版。
 - 专家层（非执行，v1.6）：`packages/guide`（Guide：方向/模型/实现路线）、`packages/reviewer`（Reviewer：模型/代码漏洞审核）；共享 `packages/core/audit/audit-run.mjs`，不接任务卡、不执行工作。
-- **统一安装包（v1.8.1，推荐）**：`pack.mjs --role unified` 把三角色 role.md / skills / 专家包打入一份包；`setup.bat` 首次选角色，`write-config` 生成一个 profile 的三个 agent preset；后续可用设置中心切角色（新会话 + 重启）。`--role coder|writer|modeler` 旧三角色包继续兼容。
+- **公开通用安装包（v2.0）**：每个 tag 只发布一个 `MMCAS-<version>-universal.zip`（零凭据），包含三角色 role.md / skills / 专家包 / 面板 / vendor；`MMCAS-Install.bat` 两阶段启动，`wizard.mjs` 选择 `team` 或 `solo`。`team` 通过邀请包在运行时把凭据写入 `%LOCALAPPDATA%\mmcas\secrets\<role>`；`solo` 只装面板 + 演示工作区。旧 `--role` / `--edition team` 定制包在 v2.0 被拒绝。
 
 ### 5.2 零注册原则
 
 队友计算机能力不强，**不注册任何外部服务**（无 GitHub/Tailscale 账号）：
 
-- **git**：PortableGit 便携版塞包（免安装）。仓库访问用部署者预生成的细粒度 PAT / deploy key（每队友一把、限单仓、可吊销），git author 署名各自角色。队友全程无感知。
-- **Tailscale**：部署者后台预生成 auth key（设过期时间 + tag），包内脚本 `tailscale up --authkey=tskey-<one-time-key>` 自动上线。设备归入部署者 tailnet；ACL 即互控开关，写死 Slave 不可 SSH Master。
-- **运行环境**：Node 便携 + pnpm + uv（Windows 单文件）随包；**官方 DSH 由用户自行安装**，MMCAS 只提供插件，setup 检测 `>=0.2.1-rc.3 <0.3.0`。
+- **git**：PortableGit 便携版塞包（免安装）。仓库访问用部署者预生成的细粒度 deploy key（每队友一把、限单仓、可吊销），通过加密邀请包在运行时导入 `secrets\<role>\id_ed25519`，**不进入安装 zip**。git author 署名各自角色。
+- **Tailscale**：部署者后台预生成 auth key（设过期时间 + tag），通过邀请包在运行时导入 `secrets\<role>\authkey.txt`；setup 提权阶段读取并执行 `tailscale up --authkey=...`。设备归入部署者 tailnet；ACL 即互控开关。
+- **运行环境**：Node 24 LTS 便携 + pnpm + uv（Windows 单文件）随包；**官方 DSH 由用户自行安装**，MMCAS 只提供插件，setup/doctor 检测 `>=0.2.1-rc.3 <0.3.0`，Node 低于 24.9.0 直接 FAIL。
 - **API 多源**：见 §5.5。
 
 ### 5.3 分发与升级
 
-- 首次交付：单个 zip → 网盘分享 / 群文件。
-- 升级：**工作区内容**由同步守护自动 git pull；**包本体**（脚本/插件）更新需重新分发 zip 或由 Master 远程替换（sync-daemon 只同步工作区仓，不含包源码）。
-- 运维：Master 经 Tailscale SSH 远程诊断修复（控制通道即运维通道）。
+- 首次交付：单个 `MMCAS-<version>-universal.zip`（零凭据）→ 网盘/群文件；邀请包与一次性码**分渠道**单独发送。
+- 升级：**工作区内容**由同步守护自动 git pull；**包本体**整体替换安装目录，不动 `%LOCALAPPDATA%\mmcas`（secrets / dsh-home / trial workspace / logs）。
+- 凭据：只在运行时写入 `%LOCALAPPDATA%\mmcas\secrets\<role>`，`icacls` 去除继承（当前用户 + SYSTEM）；安装目录出现 `pkg/secrets` 即拒绝。
+- 运维：部署者经 Tailscale SSH 远程诊断修复（控制通道即运维通道）；面板/doctor 可输出结构化检查结果。
 - 版本纪律：DSH 由用户安装并保持官方更新；MMCAS 声明兼容范围 `>=0.2.1-rc.3 <0.3.0`。**用户升级 DSH 后先运行 `MMCAS-doctor.bat`，再重跑 poller / 压缩 / 面板回归**（预览期破坏性变更频繁；0.2.x 起 agent 平面迁至 agent preset，MMCAS 以同 id 覆盖 preset-standard 注入 Role）。
 
 ### 5.4 设备确认
@@ -769,7 +770,7 @@ node {CORE}/taskcard/taskcard.mjs report tasks <id> --as <role> \
 - **成员/邀请**：`members.json`（device→person→role/captain）与 `invites.json`（只存 token 哈希）。邀请默认 24h、一次性、角色绑定；captain 邀请仅当前 captain 可发且需确认；可选下载邀请 JSON。
 - **relay**：`relay-hybrid` 用 Tailscale 内 bare git remote 作为快事实源、GitHub 镜像；`relay-only` 只用 relay，panel 同步前检查备份年龄（默认 24h）并支持 `git bundle` 导出。panel 与 sync-daemon 都按 relay 优先、hybrid 失败回落 origin；真实 relay 宿主/三端验收待做。
 - **角色 preset / 切换**：`write-role-presets.mjs` 在一个 profile 内生成 modeler/coder/writer 三个 `@deepseek-ai/dsh-agent-preset`，默认 `agent-preset-registry`；`switch-role.mjs` 改 `mmcas-panel.role` + 默认 preset，并切换 skills/git author/`team.roleModels`，记录 `mmcas-active-role.json`。已有非空会话不能原地换，需新建会话并重启。
-- **统一包**：`pack.mjs --role unified` 生成一份包含三个角色资产/skills 的包；setup 首次选择角色，角色密钥可放到 `pkg/secrets/<role>/`（bring-your-own）或用 `keybundle.mjs` 加密邀请包导入；`MMCAS_MULTI_PRESET=1` 生成三 preset。
+- **公开通用包（v2.0）**：`pack.mjs` 只生成 `MMCAS-<version>-universal`（三角色资产/skills + 面板 + vendor），零凭据；`wizard.mjs` 首次选择 `team|solo`，team 通过 `keybundle.mjs` 邀请包在运行时写入 `%LOCALAPPDATA%\mmcas\secrets\<role>`；`MMCAS_MULTI_PRESET=1` 生成三 preset。旧 `--role`/`--edition team` 包被拒绝。
 - **设置抽屉**：面板“设置”提供 Connections / Models / Memory / Experts / Security 五个分组，并保留当前/active 角色、preset 列表、传输体检、relay 状态与备份；编辑入口复用现有团队/专家房间，密钥不回显。
 - **专家记忆/恢复**：成功/失败工作项写 `workspace/experts/jobs.jsonl`（host/usage/report，随 git 同步）；成功报告摘要追加到 `memory/<host>/YYYY-MM-DD.md`，可被共享记忆检索；`expertStore.recoverInterrupted` 处理重启。v1.8.1 增加租约式多宿主接管；真实多机故障切换仍需验收。
 - **角色版本化**：`write-role-presets` 对每个 `role.md` 计算 SHA-256，可选 `roles/<role>/override.md` 追加到 base 后；版本清单写 `<DSH_HOME>/mmcas-role-versions.json`（base/override/combined），面板设置显示 description。base 更新时 override 继续叠加，不静默丢失。
@@ -784,7 +785,7 @@ node {CORE}/taskcard/taskcard.mjs report tasks <id> --as <role> \
 - **设置中心**：Providers/Model 切换、Memory embeddings/统计/归档、Experts host/mode/HA/预算入口、Security 权限/成员/token、Connections repo/Tailscale/transport/relay 均可编辑。
 - **transport 高级覆盖**：`overrides` 支持 github/tailscale/a2a/relay/syncHint/factSource/fastPath/backupExportRequired；冲突结构化拒绝；Doctor 显示覆盖。
 - **角色切换闭环**：skills 清单切换、git author、`team.roleModels` 默认模型、active-role 记录；空/新会话约束不变。
-- **密钥分发**：`keybundle.mjs` 加密邀请包（scrypt + AES-256-GCM），setup 可导入 `pkg/secrets/<role>/`；unified 包不再内置全角色 token。
+- **密钥分发（v2.0 修订）**：`keybundle.mjs` 加密邀请包（scrypt + AES-256-GCM），向导在运行时导入 `%LOCALAPPDATA%\mmcas\secrets\<role>`；安装包与安装目录内**不允许**出现 `pkg/secrets`。
 - **relay 守门**：relay-only/backupExportRequired 在 panel 同步前检查最近备份（默认 24h）；`/api/relay/status` 暴露 `backupFresh`。
 - **专家治理**：notices 支持 guide/reviewer；setup 自动生成专家 profile；`manageExperts` 限制专家宿主/模式/预算/HA；超预算需 captain/deputy；报告通知 captain + owner/requester。
 - **可靠性/配置**：outbox 跨进程锁与过期接管；`team.sync.hint`、`team.stage.stallMin` 生效；A2A 接收背压（503 + Retry-After）；per-device A2A token 哈希（兼容旧 per-role 映射）。
