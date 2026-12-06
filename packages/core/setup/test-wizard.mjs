@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, preflight } from './wizard.mjs';
+import { parseArgs, preflight, readInvite, writeInviteSecrets, generateDeployKey, copyTrialWorkspace, writeTrialTeamJson } from './wizard.mjs';
+import { createKeyBundle, writeKeyBundle } from '../team/keybundle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, 'wizard.mjs');
@@ -142,6 +143,67 @@ console.log('\n[WZ6] 角色/模式/传输选择');
   check('WZ6 relay-hybrid 带 URL 通过', relayOk.status === 0, (relayOk.stderr || relayOk.stdout || '').slice(0, 160));
   const github = run(['--mode', 'team', '--transport', 'github-only', '--repo', 'git@example.com:team/ws.git', ...baseArgs], env);
   check('WZ6 github-only 通过', github.status === 0, (github.stderr || github.stdout || '').slice(0, 160));
+}
+
+console.log('\n[WZ7] 邀请包导入');
+{
+  const secrets = path.join(ROOT, 'invite-secrets', 'coder');
+  const payload = {
+    deployKey: '-----BEGIN OPENSSH PRIVATE KEY-----\ntest-deploy\n-----END OPENSSH PRIVATE KEY-----',
+    apiKey: 'sk-test-invite',
+    authKey: 'tskey-test',
+    remoteKey: 'test-remote',
+    a2aToken: 'test-a2a-token',
+  };
+  const created = createKeyBundle({ role: 'coder', payload, code: 'invite-code-123', repo: 'git@example.com:team/ws.git', tailscale: true, transportProfile: 'tailscale-hybrid' });
+  const bundleFile = path.join(ROOT, 'invite.json');
+  writeKeyBundle(bundleFile, created.bundle);
+  const opened = readInvite({ invite: bundleFile, inviteCode: 'invite-code-123', role: 'coder' });
+  check('WZ7 解密成功', opened.ok !== false && opened.role === 'coder', JSON.stringify(opened.meta));
+  check('WZ7 meta.repo', opened.meta.repo === 'git@example.com:team/ws.git', opened.meta.repo);
+  const files = writeInviteSecrets(opened, secrets);
+  check('WZ7 id_ed25519 落盘', existsSync(path.join(secrets, 'id_ed25519')), JSON.stringify(files));
+  check('WZ7 apikey.txt 落盘', existsSync(path.join(secrets, 'apikey.txt')));
+  check('WZ7 写入内容正确', readFileSync(path.join(secrets, 'id_ed25519'), 'utf8').includes('test-deploy'));
+  let wrong = null;
+  try { readInvite({ invite: bundleFile, inviteCode: 'wrong-code', role: 'coder' }); } catch (error) { wrong = error; }
+  check('WZ7 错码拒绝', wrong !== null && !String(wrong.message).includes('wrong-code'), wrong && wrong.message);
+  const expired = createKeyBundle({ role: 'coder', payload, code: 'expired-code', ttlHours: 1, now: Date.now() - 48 * 3600 * 1000 });
+  const expiredFile = path.join(ROOT, 'invite-expired.json');
+  writeKeyBundle(expiredFile, expired.bundle);
+  let expiredError = null;
+  try { readInvite({ invite: expiredFile, inviteCode: 'expired-code', role: 'coder' }); } catch (error) { expiredError = error; }
+  check('WZ7 过期拒绝', expiredError !== null && /过期/.test(expiredError.message), expiredError && expiredError.message);
+  let roleMismatch = null;
+  try { readInvite({ invite: bundleFile, inviteCode: 'invite-code-123', role: 'writer' }); } catch (error) { roleMismatch = error; }
+  check('WZ7 角色不一致拒绝', roleMismatch !== null, roleMismatch && roleMismatch.message);
+}
+
+console.log('\n[WZ8] 手动生成 deploy key');
+{
+  const secrets = path.join(ROOT, 'manual-secrets', 'writer');
+  const result = generateDeployKey(secrets, 'writer');
+  check('WZ8 私钥存在', existsSync(path.join(secrets, 'id_ed25519')));
+  check('WZ8 公钥输出', typeof result.publicKey === 'string' && result.publicKey.startsWith('ssh-ed25519 '), String(result.publicKey).slice(0, 40));
+  const again = generateDeployKey(secrets, 'writer');
+  check('WZ8 已有 key 不覆盖', again.created === false && again.publicKey === result.publicKey);
+}
+
+console.log('\n[WZ9] solo 演示工作区');
+{
+  const src = path.join(HERE, '..', 'demo', 'trial-workspace');
+  const dest = path.join(ROOT, 'trial', 'workspace');
+  check('WZ9 示例数据目录存在', existsSync(path.join(src, 'tasks')));
+  const copied = copyTrialWorkspace(src, dest);
+  check('WZ9 复制成功', copied.created === true && existsSync(path.join(dest, 'tasks', 'T-DEMO001.md')), JSON.stringify(copied));
+  check('WZ9 示例记忆', existsSync(path.join(dest, 'memory')) && existsSync(path.join(dest, 'notices')));
+  check('WZ9 不 git init', !existsSync(path.join(dest, '.git')));
+  writeFileSync(path.join(dest, 'tasks', 'T-DEMO001.md'), '# user edit\n');
+  const second = copyTrialWorkspace(src, dest);
+  check('WZ9 二次不覆盖用户改动', second.created === false && readFileSync(path.join(dest, 'tasks', 'T-DEMO001.md'), 'utf8') === '# user edit\n');
+  const teamFile = writeTrialTeamJson(dest, 'coder');
+  const team = JSON.parse(readFileSync(teamFile, 'utf8'));
+  check('WZ9 team legacy 无 repo', team.permissions.mode === 'legacy' && !team.repo && team.transport === null, JSON.stringify(team));
 }
 
 rmSync(ROOT, { recursive: true, force: true });
