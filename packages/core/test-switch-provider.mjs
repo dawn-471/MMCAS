@@ -259,6 +259,47 @@ const dryOk = r.status === 0 && beforeDry === afterDry && /dry-run: web/.test(r.
 console.log(`${dryOk ? 'PASS' : 'FAIL'}  profile dry-run 不落盘`);
 if (!dryOk) fail++;
 
+// ---- v2.0: 运行时 API key 文件 / 占位符不得写 credentials ----
+console.log('\n=== v2.0 runtime api key ===');
+const providerPlaceholder = path.join(cfgDir, 'providers-placeholder.yaml');
+writeFileSync(providerPlaceholder, `providers:
+  - id: deepseek
+    name: DeepSeek 官方
+    base_url: https://api.deepseek.com
+    api_key: "***"
+    models:
+      - deepseek-v4-flash
+default: deepseek
+`);
+const runtimeKeyFile = path.join(tmp, 'provider.key');
+writeFileSync(runtimeKeyFile, 'sk-runtime-key-123\n');
+const credRuntime = path.join(tmp, 'cred-runtime.yaml');
+r = run('switch', 'deepseek', '--config', providerPlaceholder, '--dsh-home', dh, '--profile', 'web',
+  '--credentials', credRuntime, '--api-key-file', runtimeKeyFile);
+if (r.status !== 0) throw new Error(r.stderr);
+const credRuntimeText = readFileSync(credRuntime, 'utf8');
+const providerAfter = readFileSync(providerPlaceholder, 'utf8');
+const runtimeChecks = [
+  ['--api-key-file 写入 credentials', /MMCAS_PROVIDER_KEY: sk-runtime-key-123/.test(credRuntimeText)],
+  ['providers.yaml 不写回明文', !providerAfter.includes('sk-runtime-key-123') && providerAfter.includes('api_key: "***"')],
+];
+for (const [name, ok] of runtimeChecks) { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`); if (!ok) fail++; }
+
+const credPlaceholder = path.join(tmp, 'cred-placeholder.yaml');
+r = run('switch', 'deepseek', '--config', providerPlaceholder, '--dsh-home', dh, '--profile', 'web', '--credentials', credPlaceholder);
+if (r.status !== 0) throw new Error(r.stderr);
+const credPlaceholderText = readFileSync(credPlaceholder, 'utf8');
+const placeholderOk = !/MMCAS_PROVIDER_KEY:\s*\*\*\*/.test(credPlaceholderText)
+  && !/MMCAS_PROVIDER_KEY:\s*sk-your-key-here/.test(credPlaceholderText);
+console.log(`${placeholderOk ? 'PASS' : 'FAIL'}  占位符不写入 credentials`);
+if (!placeholderOk) fail++;
+
+r = run('switch', 'deepseek', '--config', providerPlaceholder, '--dsh-home', dh, '--profile', 'web',
+  '--credentials', credPlaceholder, '--api-key-file', path.join(tmp, 'missing-key-file'));
+const missingKeyRejected = r.status === 2 && /api-key-file|不存在|找不到/i.test((r.stderr || '') + (r.stdout || ''));
+console.log(`${missingKeyRejected ? 'PASS' : 'FAIL'}  缺失 --api-key-file 拒绝`);
+if (!missingKeyRejected) fail++;
+
 rmSync(tmp, { recursive: true, force: true });
 console.log(fail === 0 ? '\n全部通过' : `\n${fail} 项失败`);
 process.exit(fail === 0 ? 0 : 1);

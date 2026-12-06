@@ -33,6 +33,20 @@ function arg(name, def) {
   return i >= 0 ? process.argv[i + 1] : def;
 }
 
+function unquote(value) {
+  const text = String(value ?? '').trim();
+  if (text.length >= 2 && ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")))) {
+    return text.slice(1, -1);
+  }
+  return text;
+}
+
+const PLACEHOLDER_KEY_RE = /^(?:\*+|sk-your-key-here|sk-未填写|your[-_ ]?key.*|changeme|placeholder|<.*>)$/i;
+function isPlaceholderKey(value) {
+  const text = unquote(value);
+  return !text || PLACEHOLDER_KEY_RE.test(text);
+}
+
 // ---------- providers.yaml 解析（固定 schema 的 YAML 子集） ----------
 function parseProviders(text) {
   const providers = [];
@@ -54,9 +68,9 @@ function parseProviders(text) {
       const kv = body.split(':');
       const key = kv[0].trim();
       const val = kv.slice(1).join(':').trim();
-      if (key === 'name') cur.name = val;
-      else if (key === 'base_url') cur.base_url = val;
-      else if (key === 'api_key') cur.api_key = val;
+      if (key === 'name') cur.name = unquote(val);
+      else if (key === 'base_url') cur.base_url = unquote(val);
+      else if (key === 'api_key') cur.api_key = unquote(val);
       else if (key === 'models') {
         const inline = val.replace(/\s+#.*$/, '').trim();
         if (inline.startsWith('[') && inline.endsWith(']')) {
@@ -210,7 +224,7 @@ if (cmd === 'list') {
         name: p.name,
         base_url: p.base_url,
         models: p.models || [],
-        hasKey: !!p.api_key,
+        hasKey: !!p.api_key && !isPlaceholderKey(p.api_key),
       })),
     }));
     process.exit(0);
@@ -253,12 +267,32 @@ if (cmd === 'switch') {
   // 只给 --settings、未给 profile 参数 = 旧版 legacy 模式（测试/旧脚本兼容）。
   const legacyOnly = !!explicitSettings && !explicitProfile;
 
+  // v2.0: --api-key-file is authoritative (runtime secret store). A placeholder
+  // in providers.yaml must never be written into dsh credentials.
+  let resolvedApiKey = p.api_key;
+  const apiKeyFile = arg('api-key-file', null);
+  if (apiKeyFile) {
+    const absoluteKeyFile = path.resolve(apiKeyFile);
+    if (!existsSync(absoluteKeyFile)) {
+      console.error(`[mmcas] --api-key-file 不存在: ${absoluteKeyFile}`);
+      process.exit(2);
+    }
+    resolvedApiKey = readFileSync(absoluteKeyFile, 'utf8').trim();
+    if (!resolvedApiKey) {
+      console.error(`[mmcas] --api-key-file 为空: ${absoluteKeyFile}`);
+      process.exit(2);
+    }
+  }
+  if (isPlaceholderKey(resolvedApiKey)) resolvedApiKey = null;
+
   const credText = existsSync(credPath) ? readFileSync(credPath, 'utf8') : 'version: 1\nrefs:\n';
   let newCred = credText;
-  if (/^refs:/m.test(newCred)) {
-    newCred = setKeyInSection(newCred, 'refs', 'MMCAS_PROVIDER_KEY', p.api_key || 'sk-未填写');
-  } else {
-    newCred = newCred.trimEnd() + '\nrefs:\n  MMCAS_PROVIDER_KEY: ' + (p.api_key || 'sk-未填写') + '\n';
+  if (resolvedApiKey) {
+    if (/^refs:/m.test(newCred)) {
+      newCred = setKeyInSection(newCred, 'refs', 'MMCAS_PROVIDER_KEY', resolvedApiKey);
+    } else {
+      newCred = newCred.trimEnd() + '\nrefs:\n  MMCAS_PROVIDER_KEY: ' + resolvedApiKey + '\n';
+    }
   }
 
   const catalogLines = models.length > 0 ? buildCatalogLines(models) : null;
