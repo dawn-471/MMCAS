@@ -13,6 +13,7 @@
 - **面板试用（solo）**：`MMCAS-Trial.bat` 安装面板 + 本地演示工作区，无 API key/UAC/同步/专家/A2A。
 - **运行时密钥库**：`%LOCALAPPDATA%\mmcas\secrets\<role>`，原子写 + `icacls` 收紧；`pkg/secrets` 在安装目录内被拒绝。
 - **邀请码运行时导入**：部署者 `keybundle create` 生成加密邀请包 + 码（TTL + 可吊销；当前无服务端一次性状态），成员向导导入；邀请码不入日志/计划/安装包。
+- **入站 SSH 公钥闭环**：`keybundle create` 可携带 `--master-pub` / `--remote-pubkeys`（`--remote-key` 自动读取 `.pub`）；成员向导写入 `secrets\master.pub` 与 `secrets\remote-pubkeys.json`，`setup-apply.ps1` 在提权/续跑时兜底生成，`enable-ssh.ps1` 注入 `administrators_authorized_keys`。
 - **doctor 重构**：`doctor-lib.mjs` + `--json` + `--mode team|solo` + `--fix` 安全修复；新增 node-version/install-layout/secrets-dir/workspace-remote/transport/provider-key 检查。
 - **`mmcas` CLI**：`setup/trial/doctor/repair/invite/update/version`，安装后加入用户 PATH。
 - **CI/Release**：`windows-latest` 测试 → 打包 → 验尸 → gitleaks；tag 自动上传 zip + sha256。
@@ -29,6 +30,7 @@
 
 - 旧角色定制包（`pack.mjs --role coder|writer|modeler` / `--edition team`）与 `pkg/secrets` 安装布局；v2.0 安装器直接拒绝旧包。
 - `pack.mjs` 从 `%LOCALAPPDATA%\mmcas` 读取并注入 deploy key / Tailscale auth key / API key / A2A token 的路径。
+- 公开包不再携带 `start-sync.bat` / `doctor.bat` / `mmcas.bat` 等 v1 相对路径死启动器。
 
 ### 兼容
 

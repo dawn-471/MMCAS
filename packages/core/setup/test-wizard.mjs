@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, preflight, readInvite, writeInviteSecrets, generateDeployKey, copyTrialWorkspace, writeTrialTeamJson } from './wizard.mjs';
+import { parseArgs, preflight, readInvite, writeInviteSecrets, writeInboundSshKeys, generateDeployKey, copyTrialWorkspace, writeTrialTeamJson } from './wizard.mjs';
 import { createKeyBundle, writeKeyBundle } from '../team/keybundle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -244,6 +244,51 @@ console.log('\n[WZ10] 仅邀请包的非交互安装');
   check('WZ10 从邀请包补 repo', json && json.plan && json.plan.repo === repo, JSON.stringify(json && json.plan && json.plan.repo));
   check('WZ10 写入 provider.key', existsSync(path.join(home, 'secrets', 'coder', 'provider.key')));
   check('WZ10 输出不含邀请码', !(cli.stdout || '').includes('invite-only-code'));
+}
+
+console.log('\n[WZ11] 入站 SSH 公钥生产');
+{
+  const home = path.join(ROOT, 'inbound-home');
+  const secrets = path.join(home, 'secrets', 'coder');
+  const generated = generateDeployKey(secrets, 'coder');
+  // Reuse the generated keypair as the invitation's remote-control key.
+  const remoteKey = path.join(secrets, 'remote-key');
+  writeFileSync(remoteKey, readFileSync(generated.key, 'utf8'));
+  writeFileSync(remoteKey + '.pub', generated.publicKey + '\n');
+  const masterPub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTMASTER mmcas-master';
+  const modelerPub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTMODELER mmcas-modeler';
+  const written = writeInboundSshKeys({
+    payload: { masterPub, remotePubkeys: { modeler: modelerPub } },
+  }, home, 'coder', { secretsDir: secrets });
+  check('WZ11 master.pub 写入', readFileSync(path.join(home, 'secrets', 'master.pub'), 'utf8').trim() === masterPub, written.masterPub);
+  const map = JSON.parse(readFileSync(path.join(home, 'secrets', 'remote-pubkeys.json'), 'utf8'));
+  check('WZ11 邀请包公钥合并', map.modeler === modelerPub, JSON.stringify(map));
+  check('WZ11 本机 remote key 公钥合并', map.coder === generated.publicKey, JSON.stringify(map.coder));
+  check('WZ11 remote-key.pub 存在', existsSync(remoteKey + '.pub'), written.remotePubKey);
+
+  // Older bundles only carry remoteKey: derive the public half locally.
+  const oldSecrets = path.join(home, 'secrets', 'writer');
+  mkdirSync(oldSecrets, { recursive: true });
+  const oldKey = path.join(oldSecrets, 'remote-key');
+  const oldGenerated = generateDeployKey(oldSecrets, 'writer');
+  writeFileSync(oldKey, readFileSync(oldGenerated.key, 'utf8'));
+  rmSync(oldKey + '.pub', { force: true });
+  const derived = writeInboundSshKeys({ payload: {} }, home, 'writer', { secretsDir: oldSecrets });
+  const map2 = JSON.parse(readFileSync(path.join(home, 'secrets', 'remote-pubkeys.json'), 'utf8'));
+  check('WZ11 旧邀请包可推导公钥', map2.writer === oldGenerated.publicKey, derived.remotePubKey);
+}
+
+console.log('\n[WZ12] apply 复用计划中的自定义 home');
+{
+  const planHome = path.join(ROOT, 'custom-home');
+  const planDsh = path.join(ROOT, 'custom-dsh');
+  const planFile = path.join(ROOT, 'plan-home.json');
+  writeFileSync(planFile, JSON.stringify({ schemaVersion: 1, role: 'coder', mode: 'team', transport: 'github-only', repo: null,
+    mmcasHome: planHome, dshHome: planDsh, secretsDir: path.join(planHome, 'secrets', 'coder'),
+    steps: { tailscale: { enabled: false }, ssh: { enabled: false }, a2a: { enabled: false }, relay: { enabled: false }, sync: { enabled: true } } }, null, 2));
+  const parsed = parseArgs(['--apply', '--base', ROOT]);
+  check('WZ12 默认 home 非自定义', parsed.mmcasHome !== path.resolve(planHome), parsed.mmcasHome);
+  check('WZ12 显式标记', parsed.mmcasHomeExplicit === false && parsed.dshHomeExplicit === false);
 }
 
 rmSync(ROOT, { recursive: true, force: true });

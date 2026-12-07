@@ -22,7 +22,7 @@ try {
   $plan = Get-Content -LiteralPath $planPath -Raw -Encoding UTF8 | ConvertFrom-Json
   $role = [string]$plan.role
   $mode = [string]$plan.mode
-  $mmcasHome = Join-Path $env:LOCALAPPDATA 'mmcas'
+  $mmcasHome = if ($plan.mmcasHome) { [string]$plan.mmcasHome } else { Join-Path $env:LOCALAPPDATA 'mmcas' }
   $secrets = Join-Path $mmcasHome ("secrets\" + $role)
 
   function Find-CoreScript([string]$Name) {
@@ -65,16 +65,55 @@ try {
   }
 
   if ($plan.steps.ssh.enabled -eq $true) {
+    # Materialize inbound public keys before enable-ssh.ps1 reads them. Stage A
+    # normally does this in wizard.mjs; this block makes elevated/resumed runs
+    # and older invitations self-healing.
+    $remoteKey = Join-Path $secrets 'remote-key'
+    $remotePub = $remoteKey + '.pub'
+    if ((Test-Path -LiteralPath $remoteKey) -and -not (Test-Path -LiteralPath $remotePub)) {
+      $bundledKeygen = Join-Path $root 'pkg\git\usr\bin\ssh-keygen.exe'
+      $keygen = if (Test-Path -LiteralPath $bundledKeygen) { $bundledKeygen } else { 'ssh-keygen' }
+      try {
+        $pubText = (& $keygen -y -f $remoteKey 2>$null | Out-String).Trim()
+        if ($pubText) { Set-Content -LiteralPath $remotePub -Value $pubText -Encoding ASCII }
+      } catch { Write-Log 'Could not derive remote-key.pub (inbound SSH may be incomplete)' }
+    }
+    if (Test-Path -LiteralPath $remotePub) {
+      $pubText = (Get-Content -LiteralPath $remotePub -Raw).Trim()
+      $mapPath = Join-Path $mmcasHome 'secrets\remote-pubkeys.json'
+      $map = @{}
+      if (Test-Path -LiteralPath $mapPath) {
+        try {
+          $existing = Get-Content -LiteralPath $mapPath -Raw | ConvertFrom-Json
+          foreach ($prop in $existing.PSObject.Properties) { $map[$prop.Name] = [string]$prop.Value }
+        } catch {}
+      }
+      $map[$role] = $pubText
+      New-Item -ItemType Directory -Path (Split-Path -Parent $mapPath) -Force | Out-Null
+      $map | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $mapPath -Encoding UTF8
+      Write-Log 'Wrote runtime remote-pubkeys.json'
+    }
+    $masterPub = Join-Path $mmcasHome 'secrets\master.pub'
+    if (-not (Test-Path -LiteralPath $masterPub)) {
+      $deployerMaster = Join-Path $mmcasHome 'master-key\mmcas-master.pub'
+      if (Test-Path -LiteralPath $deployerMaster) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $masterPub) -Force | Out-Null
+        Copy-Item -LiteralPath $deployerMaster -Destination $masterPub -Force
+        Write-Log 'Installed runtime master.pub from master-key'
+      }
+    }
     $ssh = Find-CoreScript 'enable-ssh.ps1'
     if ($ssh) {
       & powershell -NoProfile -ExecutionPolicy Bypass -File $ssh
       if ($LASTEXITCODE -ne 0) { Write-Log 'enable-ssh.ps1 reported a failure (SSH is optional)' }
     }
-    $remoteKey = Join-Path $secrets 'remote-key'
     if (Test-Path -LiteralPath $remoteKey) {
       $remoteDir = Join-Path $mmcasHome ("remote-keys\" + $role)
       New-Item -ItemType Directory -Path $remoteDir -Force | Out-Null
       Copy-Item -LiteralPath $remoteKey -Destination (Join-Path $remoteDir ("mmcas-" + $role)) -Force
+      if (Test-Path -LiteralPath $remotePub) {
+        Copy-Item -LiteralPath $remotePub -Destination (Join-Path $remoteDir ("mmcas-" + $role + '.pub')) -Force
+      }
       Write-Log 'Installed per-device remote-control key'
     }
   }

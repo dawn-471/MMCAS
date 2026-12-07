@@ -69,6 +69,37 @@ console.log('\n[KB3] CLI 创建');
   check('KB3 CLI 包可解密', opened.ok === true && opened.payload.deployKey === 'deploy-key-value');
 }
 
+console.log('\n[KB4] 入站公钥负载');
+{
+  const masterPub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTMASTER mmcas-master';
+  const remotePubkeys = { modeler: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTMODELER mmcas-modeler' };
+  const created = createKeyBundle({
+    role: 'coder',
+    payload: { ...payload, masterPub, remotePubkeys },
+    code: 'pub-code',
+  });
+  const opened = openKeyBundle(created.bundle, 'pub-code');
+  check('KB4 公钥负载可解密', opened.ok === true && opened.payload.masterPub === masterPub
+    && opened.payload.remotePubkeys.modeler === remotePubkeys.modeler, JSON.stringify(opened).slice(0, 240));
+  const out = path.join(ROOT, 'pub-secrets', 'coder');
+  writeKeyBundleFiles(out, opened.payload);
+  check('KB4 master.pub 落盘', readFileSync(path.join(out, 'master.pub'), 'utf8').trim() === masterPub);
+  const map = JSON.parse(readFileSync(path.join(out, 'remote-pubkeys.json'), 'utf8'));
+  check('KB4 remote-pubkeys.json 落盘', map.modeler === remotePubkeys.modeler, JSON.stringify(map));
+
+  const remoteKey = path.join(ROOT, 'remote-key');
+  writeFileSync(remoteKey, 'remote-private\n');
+  writeFileSync(remoteKey + '.pub', remotePubkeys.modeler + '\n');
+  const out2 = path.join(ROOT, 'cli-pub-bundle.json');
+  const cli = spawnSync(process.execPath, [CLI, 'create', '--role', 'modeler', '--remote-key', remoteKey,
+    '--master-pub', path.join(out, 'master.pub'), '--code', 'pub-code', '--out', out2], { encoding: 'utf8', windowsHide: true });
+  check('KB4 CLI 公钥参数成功', cli.status === 0, cli.stderr || cli.stdout.slice(0, 200));
+  const cliOpened = openKeyBundle(readKeyBundle(out2).bundle, 'pub-code');
+  check('KB4 CLI 自动带上 remote-key.pub', cliOpened.ok === true
+    && cliOpened.payload.remotePubkeys.modeler === remotePubkeys.modeler, JSON.stringify(cliOpened.payload || {}).slice(0, 240));
+  check('KB4 CLI 带上 master.pub', cliOpened.ok === true && cliOpened.payload.masterPub === masterPub);
+}
+
 rmSync(ROOT, { recursive: true, force: true });
 console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');
 process.exit(fail === 0 ? 0 : 1);

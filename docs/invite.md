@@ -16,6 +16,8 @@ node packages/core/team/keybundle.mjs create \
   --apikey C:\secure\coder_api_key.txt \
   --authkey C:\secure\ts_authkey.txt \
   --remote-key C:\secure\remote_key \
+  --remote-pubkeys C:\secure\remote-pubkeys.json \
+  --master-pub C:\secure\master.pub \
   --tailscale \
   --transport tailscale-hybrid \
   --ttl-hours 72 \
@@ -27,6 +29,8 @@ node packages/core/team/keybundle.mjs create \
 - `file`：邀请包路径；
 - `code`：邀请码（生成时显示一次，不要写进任何日志/仓库/聊天群公告）；
 - `expiresAt`：过期时间。
+
+`--remote-key <file>` 会自动读取同目录的 `<file>.pub` 并写入 `remote-pubkeys.json`；`--master-pub`（或 `--master-key <file>`）把部署者/Master 公钥带入邀请包。成员向导会把它们落到 `%LOCALAPPDATA%\mmcas\secrets\master.pub` 与 `%LOCALAPPDATA%\mmcas\secrets\remote-pubkeys.json`，供 `enable-ssh.ps1` 注入入站 `authorized_keys`。
 
 4. 把 `invite-coder.json` 与 `code` 通过不同渠道分别发给成员。
 
@@ -52,7 +56,8 @@ node pkg/core/setup/wizard.mjs --base . --role coder --mode team \
 
 成功后：
 
-- `%LOCALAPPDATA%\mmcas\secrets\<role>\` 出现 `id_ed25519`、`apikey.txt`、`authkey.txt` 等文件；
+- `%LOCALAPPDATA%\mmcas\secrets\<role>\` 出现 `id_ed25519`、`apikey.txt`、`authkey.txt`、`remote-key` 等文件；
+- `%LOCALAPPDATA%\mmcas\secrets\master.pub` 与 `%LOCALAPPDATA%\mmcas\secrets\remote-pubkeys.json` 出现（邀请包携带公钥，或由本机 `remote-key` 推导）；
 - 工作区被克隆；
 - `MMCAS-doctor.bat` 通过。
 

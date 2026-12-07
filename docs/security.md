@@ -15,6 +15,7 @@
 | Tailscale auth key | `...\secrets\<role>\authkey.txt` | 一次性上线 |
 | 模型 API key | `...\secrets\<role>\provider.key` | `switch-provider` 写入 dsh `.credentials.yaml` 的 `MMCAS_PROVIDER_KEY` |
 | remote-control key | `...\secrets\<role>\remote-key` | SSH 远程控制 |
+| 入站 SSH 公钥 | `...\secrets\master.pub` / `...\secrets\remote-pubkeys.json` | 由邀请包导入或从本机 `remote-key` 推导，`enable-ssh.ps1` 注入 |
 | A2A token | `%LOCALAPPDATA%\mmcas\a2a-token.txt` | per-device；`members.json` 只存 SHA-256 哈希 |
 | 邀请包 | 用户指定路径（通常仓外） | scrypt + AES-256-GCM；邀请码单独传递 |
 
@@ -26,7 +27,7 @@
 icacls "$env:LOCALAPPDATA\mmcas\secrets\coder"
 ```
 
-应只看到当前用户与 `SYSTEM`（以及必要的继承管理员组，取决于本机策略）。ACL 失败时安装器会 WARN，不阻断，但应手动修复。
+应只看到当前用户与 `SYSTEM`（以及必要的继承管理员组，取决于本机策略）。`MMCAS-doctor.bat` 的 `secrets-acl` 检查失败会记为 FAIL；安装器写入密钥时会尝试自动收紧，失败时仍应手动修复。
 
 ## 日志与脱敏
 

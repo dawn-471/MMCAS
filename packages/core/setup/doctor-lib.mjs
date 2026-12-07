@@ -284,7 +284,7 @@ export async function runChecks(options = {}) {
       const user = String(env.USERNAME || '').trim();
       const hasUser = user ? new RegExp(user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(output) : true;
       if (!acl.error && acl.status === 0 && !hasInherited && hasUser) ok('secrets-acl', 'current user + SYSTEM only');
-      else warn('secrets-acl', 'secrets ACL still has inherited/other entries', `icacls "${secretsDir}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" /grant:r "*S-1-5-18:(OI)(CI)F"`);
+      else fail('secrets-acl', 'secrets ACL still has inherited/other entries', `icacls "${secretsDir}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" /grant:r "*S-1-5-18:(OI)(CI)F"`);
     }
 
     const workspaceGit = path.join(root, 'workspace', '.git');

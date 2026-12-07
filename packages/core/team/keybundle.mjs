@@ -19,6 +19,8 @@ export const KEY_BUNDLE_FILES = {
   apiKey: SECRET_FILE_NAMES.apiKey,
   remoteKey: SECRET_FILE_NAMES.remoteKey,
   a2aToken: SECRET_FILE_NAMES.a2aToken,
+  masterPub: SECRET_FILE_NAMES.masterPublic,
+  remotePubkeys: SECRET_FILE_NAMES.remotePubkeys,
 };
 
 const ROLES = ['modeler', 'coder', 'writer'];
@@ -105,10 +107,15 @@ export function writeKeyBundleFiles(outDir, payload = {}) {
   mkdirSync(outDir, { recursive: true });
   const written = [];
   for (const [key, name] of Object.entries(KEY_BUNDLE_FILES)) {
-    const value = clean(payload[key]);
-    if (!value) continue;
+    const raw = payload[key];
+    // Public-key maps are objects (role -> openssh pubkey); everything else is text.
+    const value = raw && typeof raw === 'object'
+      ? JSON.stringify(raw, null, 2)
+      : clean(raw);
+    if (!value || !String(value).trim()) continue;
+    const text = String(value);
     const file = path.join(outDir, name);
-    writeFileSync(file, value + (value.endsWith('\n') ? '' : '\n'));
+    writeFileSync(file, text + (text.endsWith('\n') ? '' : '\n'));
     try { chmodSync(file, 0o600); } catch {}
     written.push(file);
   }
@@ -125,17 +132,48 @@ function has(args, name) {
 function readOptional(file) {
   try { return file && existsSync(file) ? readFileSync(file, 'utf8').trim() : ''; } catch { return ''; }
 }
+function readOptionalJson(file) {
+  const text = readOptional(file);
+  if (!text) return null;
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+function publicKeyFor(keyFile) {
+  const direct = readOptional(`${keyFile}.pub`);
+  if (direct) return direct;
+  return '';
+}
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   const cmd = args[0];
   if (cmd === 'create') {
+    const role = arg(args, 'role');
+    const remoteKeyFile = arg(args, 'remote-key');
+    const remotePubkeys = {
+      ...(readOptionalJson(arg(args, 'remote-pubkeys')) || {}),
+    };
+    // A deployer normally already has <remote-key>.pub next to the private key;
+    // carry it so members can install inbound control keys without guessing.
+    if (remoteKeyFile) {
+      const pub = publicKeyFor(remoteKeyFile);
+      if (pub) remotePubkeys[role] = pub;
+    }
+    const masterKeyFile = arg(args, 'master-key');
+    const masterPub = readOptional(arg(args, 'master-pub'))
+      || (masterKeyFile ? publicKeyFor(masterKeyFile) : '');
     const payload = {
       deployKey: readOptional(arg(args, 'deploy-key')),
       authKey: readOptional(arg(args, 'authkey')),
       apiKey: readOptional(arg(args, 'apikey')),
-      remoteKey: readOptional(arg(args, 'remote-key')),
+      remoteKey: readOptional(remoteKeyFile),
       a2aToken: readOptional(arg(args, 'a2a-token')),
+      ...(masterPub ? { masterPub } : {}),
+      ...(Object.keys(remotePubkeys).length ? { remotePubkeys } : {}),
       ...(arg(args, 'payload') && existsSync(arg(args, 'payload')) ? JSON.parse(readFileSync(arg(args, 'payload'), 'utf8')) : {}),
     };
     const result = createKeyBundle({

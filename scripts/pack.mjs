@@ -73,9 +73,9 @@ for (const file of coreFiles) copy(`packages/core/${file}`, `core/${file}`);
 // setup / onboarding scripts
 const setupFiles = [
   'setup/setup.bat', 'setup/MMCAS-Install.bat', 'setup/MMCAS-Trial.bat', 'setup/MMCAS-doctor.bat',
-  'setup/MMCAS-Agent.bat', 'setup/doctor.mjs', 'setup/doctor.bat', 'setup/env.bat',
+  'setup/MMCAS-Agent.bat', 'setup/doctor.mjs', 'setup/env.bat',
   'setup/enable-a2a.ps1', 'setup/enable-ssh.ps1', 'setup/init-relay.ps1', 'setup/update-ssh-command.mjs',
-  'setup/sshd_config.template', 'setup/start-sync.bat', 'setup/mmcas.bat',
+  'setup/sshd_config.template',
 ];
 for (const file of setupFiles) copy(`packages/core/${file}`, `core/${file}`);
 

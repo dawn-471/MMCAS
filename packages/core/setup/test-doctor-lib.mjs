@@ -150,6 +150,18 @@ console.log('\n[DOC9] SSH workspace core.sshCommand');
   writeValidWorkspace();
 }
 
+console.log('\n[DOC10] secrets ACL 收紧后可 OK');
+if (process.platform === 'win32') {
+  const { applyWindowsAcl } = await import('../secrets/store.mjs');
+  const acl = applyWindowsAcl(path.join(HOME, 'secrets', 'coder'));
+  check('DOC10 icacls 收紧成功', acl.ok === true, JSON.stringify(acl));
+  const result = await runChecks(teamOpts);
+  const item = result.results.find((entry) => entry.id === 'secrets-acl');
+  check('DOC10 secrets-acl ok', item && item.level === 'ok', JSON.stringify(item));
+} else {
+  console.log('  SKIP  DOC10 非 Windows');
+}
+
 console.log('\n[DOC8] solo 跳过 team 专属检查');
 {
   const solo = await runChecks({ ...teamOpts, mode: 'solo' });

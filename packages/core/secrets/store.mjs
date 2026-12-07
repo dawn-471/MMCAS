@@ -23,6 +23,8 @@ export const SECRET_FILE_NAMES = {
   apiKey: 'apikey.txt',
   remoteKey: 'remote-key',
   remotePublic: 'remote-key.pub',
+  remotePubkeys: 'remote-pubkeys.json',
+  masterPublic: 'master.pub',
   providerKey: 'provider.key',
   a2aToken: 'a2a-token.txt',
 };

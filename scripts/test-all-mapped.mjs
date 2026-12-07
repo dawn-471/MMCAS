@@ -11,7 +11,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 const ROOT = process.cwd();
-const keep = process.argv.includes('--keep');
+const args = process.argv.slice(2);
+const keep = args.includes('--keep');
+const forwarded = args.filter((value) => value !== '--keep');
 const temp = mkdtempSync(path.join(os.tmpdir(), 'mmcas-test-mapped-'));
 const SKIP_TOP = new Set(['.git', '.hermes', 'node_modules', 'build', 'logs', 'workspace', 'feedback']);
 
@@ -51,7 +53,7 @@ mapDir(path.join(temp, 'packages'));
 mapDir(path.join(temp, 'scripts'));
 console.log(`MMCAS mapped test copy: ${temp}（端口替换 ${mapped} 处）`);
 
-const result = spawnSync(process.execPath, [path.join(temp, 'scripts', 'test-all.mjs')], {
+const result = spawnSync(process.execPath, [path.join(temp, 'scripts', 'test-all.mjs'), ...forwarded], {
   cwd: temp,
   stdio: 'inherit',
   env: { ...process.env, MMCAS_TEST_MAPPED: '1' },

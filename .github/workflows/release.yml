@@ -24,12 +24,14 @@ jobs:
           node-version: "24"
 
       - name: Cache vendor
+        id: cache-vendor
         uses: actions/cache@v4
         with:
           path: vendor
-          key: mmcas-vendor-${{ hashFiles('scripts/download-vendor.sh') }}
+          key: ${{ runner.os }}-mmcas-vendor-${{ hashFiles('scripts/download-vendor.sh') }}
 
       - name: Download vendor assets
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
         shell: bash
         run: bash scripts/download-vendor.sh
 
@@ -41,6 +43,12 @@ jobs:
 
       - name: Verify public package
         run: node scripts/verify-public-package.mjs build/MMCAS-universal --json
+
+      - name: Trial smoke on release zip
+        shell: bash
+        run: |
+          VERSION=$(cat VERSION)
+          MMCAS_TRIAL_ZIP="build/MMCAS-${VERSION}-universal.zip" node packages/core/setup/test-trial-clean.mjs
 
       - name: gitleaks
         uses: gitleaks/gitleaks-action@v2

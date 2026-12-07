@@ -88,6 +88,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     relayUrl: raw.relayUrl || process.env.MMCAS_RELAY_URL || '',
     relayHost: raw.relayHost || process.env.MMCAS_RELAY_HOST || '',
     generateDeployKey: raw.generateDeployKey === true,
+    mmcasHomeExplicit: raw.mmcasHome !== undefined || Boolean(process.env.MMCAS_HOME),
+    dshHomeExplicit: raw.dshHome !== undefined,
     nonInteractive: raw.nonInteractive === true,
     planOnly: raw.planOnly === true,
     apply: raw.apply === true,
@@ -250,6 +252,8 @@ export function buildPlan(args, context = {}) {
     mode,
     transport,
     repo,
+    mmcasHome: args.mmcasHome,
+    dshHome: args.dshHome,
     secretsDir,
     needsAdmin: tailscale,
     trial: mode === 'solo' ? { workspace: args.trialWorkspace } : null,
@@ -309,7 +313,18 @@ function writeSecretIfChanged(mmcasHome, role, name, value) {
   return true;
 }
 
-export function generateDeployKey(secretsDir, role = 'device') {
+export function sshKeygenExecutable(base = '') {
+  const candidates = [
+    path.join(base || '', 'pkg', 'git', 'usr', 'bin', 'ssh-keygen.exe'),
+    path.join(base || '', 'pkg', 'git', 'usr', 'bin', 'ssh-keygen'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return 'ssh-keygen';
+}
+
+export function generateDeployKey(secretsDir, role = 'device', options = {}) {
   mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
   const key = path.join(secretsDir, 'id_ed25519');
   if (existsSync(key)) {
@@ -317,7 +332,8 @@ export function generateDeployKey(secretsDir, role = 'device') {
     try { publicKey = readFileSync(`${key}.pub`, 'utf8').trim(); } catch {}
     return { key, publicKey, created: false };
   }
-  const result = spawnSync('ssh-keygen', ['-t', 'ed25519', '-f', key, '-N', '', '-C', `mmcas-${role}`], {
+  const sshKeygen = options.sshKeygen || sshKeygenExecutable(options.base);
+  const result = spawnSync(sshKeygen, ['-t', 'ed25519', '-f', key, '-N', '', '-C', `mmcas-${role}`], {
     encoding: 'utf8',
     windowsHide: true,
     timeout: 30000,
@@ -327,6 +343,67 @@ export function generateDeployKey(secretsDir, role = 'device') {
   }
   applyWindowsAcl(secretsDir);
   return { key, publicKey: readFileSync(`${key}.pub`, 'utf8').trim(), created: true };
+}
+
+/**
+ * Materialize inbound SSH trust data under <MMCAS_HOME>\secrets:
+ *   master.pub           deployer/master controller key
+ *   remote-pubkeys.json  role -> public key map consumed by enable-ssh.ps1
+ * The invitation bundle carries the public keys; the member's own remote-key.pub
+ * is derived locally when older bundles only contain the private key.
+ */
+export function writeInboundSshKeys(opened, mmcasHome, role, options = {}) {
+  const base = options.base || '';
+  const secretsRoot = path.join(mmcasHome, 'secrets');
+  const secretsDir = options.secretsDir || path.join(secretsRoot, role);
+  const result = { masterPub: '', remotePubkeys: '', remotePubKey: '' };
+  const payload = opened?.payload || {};
+
+  const map = {};
+  try {
+    const existing = JSON.parse(readFileSync(path.join(secretsRoot, 'remote-pubkeys.json'), 'utf8'));
+    for (const [key, value] of Object.entries(existing || {})) {
+      if (typeof value === 'string' && value.trim()) map[key] = value.trim();
+    }
+  } catch {}
+  if (payload.remotePubkeys && typeof payload.remotePubkeys === 'object' && !Array.isArray(payload.remotePubkeys)) {
+    for (const [key, value] of Object.entries(payload.remotePubkeys)) {
+      if (typeof value === 'string' && value.trim()) map[key] = value.trim();
+    }
+  }
+
+  const remoteKey = path.join(secretsDir, 'remote-key');
+  let remotePub = '';
+  try { remotePub = readFileSync(`${remoteKey}.pub`, 'utf8').trim(); } catch {}
+  if (!remotePub && existsSync(remoteKey)) {
+    const sshKeygen = sshKeygenExecutable(base);
+    const derived = spawnSync(sshKeygen, ['-y', '-f', remoteKey], {
+      encoding: 'utf8', windowsHide: true, timeout: 15000,
+    });
+    if (derived.status === 0) remotePub = String(derived.stdout || '').trim();
+    else console.warn('[mmcas] 警告: 无法从 remote-key 推导公钥，入站 SSH 公钥可能不完整');
+  }
+  if (remotePub) {
+    map[role] = remotePub;
+    const pubFile = `${remoteKey}.pub`;
+    if (!existsSync(pubFile)) writeFileSync(pubFile, remotePub + '\n', { mode: 0o600 });
+    result.remotePubKey = pubFile;
+  }
+
+  mkdirSync(secretsRoot, { recursive: true, mode: 0o700 });
+  if (Object.keys(map).length) {
+    const mapFile = path.join(secretsRoot, 'remote-pubkeys.json');
+    writeFileSync(mapFile, JSON.stringify(map, null, 2) + '\n', { mode: 0o600 });
+    result.remotePubkeys = mapFile;
+  }
+  const masterPub = typeof payload.masterPub === 'string' ? payload.masterPub.trim() : '';
+  if (masterPub) {
+    const masterFile = path.join(secretsRoot, 'master.pub');
+    writeFileSync(masterFile, masterPub + '\n', { mode: 0o600 });
+    result.masterPub = masterFile;
+  }
+  applyWindowsAcl(secretsRoot);
+  return result;
 }
 
 export function copyTrialWorkspace(src, dest) {
@@ -553,9 +630,12 @@ export async function applyPlan(plan, args, options = {}) {
     if (options.invite) {
       writeInviteSecrets(options.invite, secretsDir, { overwrite: false });
     } else if (args.generateDeployKey && !existsSync(path.join(secretsDir, 'id_ed25519'))) {
-      const generated = generateDeployKey(secretsDir, role);
+      const generated = generateDeployKey(secretsDir, role, { base });
       created.deployPublicKey = generated.publicKey;
     }
+    // Always materialize inbound SSH trust files, including when only a
+    // pre-existing remote-key is present (resume/idempotent apply).
+    created.inboundSsh = writeInboundSshKeys(options.invite || { payload: {} }, mmcasHome, role, { base, secretsDir });
 
     let apiKey = args.apiKey || '';
     if (!apiKey && args.apiKeyFile && existsSync(args.apiKeyFile)) apiKey = readFileSync(args.apiKeyFile, 'utf8').trim();
@@ -762,6 +842,10 @@ async function main() {
     args.mode = existingPlan.mode;
     args.transport = existingPlan.transport;
     if (!args.repo) args.repo = existingPlan.repo;
+    // setup.bat elevates with only --elevated/--apply; keep custom install homes
+    // from the plan instead of silently falling back to %LOCALAPPDATA%.
+    if (existingPlan.mmcasHome && !args.mmcasHomeExplicit) args.mmcasHome = path.resolve(existingPlan.mmcasHome);
+    if (existingPlan.dshHome && !args.dshHomeExplicit) args.dshHome = path.resolve(existingPlan.dshHome);
     if (existingPlan.trial && existingPlan.trial.workspace) args.trialWorkspace = existingPlan.trial.workspace;
   }
   if (!args.role && !args.nonInteractive) {
@@ -844,6 +928,7 @@ async function main() {
     // so the elevated --apply pass never needs the invite code on its command line.
     if (plan.mode === 'team') {
       if (invite) writeInviteSecrets(invite, plan.secretsDir, { overwrite: false });
+      writeInboundSshKeys(invite || { payload: {} }, args.mmcasHome, plan.role, { base: args.base, secretsDir: plan.secretsDir });
       if (args.apiKey) writeSecretIfChanged(args.mmcasHome, plan.role, 'providerKey', String(args.apiKey).trim() + '\n');
     }
     if (args.json) {

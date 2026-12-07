@@ -22,7 +22,9 @@ const filter = filterIndex >= 0 ? String(args[filterIndex + 1] || '') : '';
 // 59xxx panel-test ports. Delegate to the reproducible remapped copy unless
 // the caller is already inside it (MMCAS_TEST_MAPPED=1), filtered, or opted out.
 if (process.platform === 'win32' && !process.env.MMCAS_TEST_MAPPED && !filter && !args.includes('--no-remap')) {
-  const mapped = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'test-all-mapped.mjs')], {
+  // Forward --skip-ps/--timeout (and anything else) to the mapped copy.
+  const forwarded = args.filter((value) => value !== '--no-remap');
+  const mapped = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'test-all-mapped.mjs'), ...forwarded], {
     stdio: 'inherit',
     env: { ...process.env, MMCAS_TEST_MAPPED: '1' },
   });

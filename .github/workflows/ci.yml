@@ -22,12 +22,14 @@ jobs:
           node-version: "24"
 
       - name: Cache vendor
+        id: cache-vendor
         uses: actions/cache@v4
         with:
           path: vendor
-          key: mmcas-vendor-${{ hashFiles('scripts/download-vendor.sh') }}
+          key: ${{ runner.os }}-mmcas-vendor-${{ hashFiles('scripts/download-vendor.sh') }}
 
       - name: Download vendor assets
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
         shell: bash
         run: bash scripts/download-vendor.sh
 

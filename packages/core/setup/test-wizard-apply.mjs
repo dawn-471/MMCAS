@@ -5,7 +5,8 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildSshCommand, isSshRemote, writeA2AToken } from './wizard.mjs';
+import { buildSshCommand, generateDeployKey, isSshRemote, writeA2AToken } from './wizard.mjs';
+import { createKeyBundle, writeKeyBundle } from '../team/keybundle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..', '..');
@@ -242,6 +243,89 @@ console.log('\n[AP5] SSH deploy key 命令');
   check('AP5 key 路径归一化', github.includes('C:/secret dir/id_ed25519') && github.includes('IdentitiesOnly=yes'), github);
   const generic = buildSshCommand('ssh://git@example.com/ws.git', 'C:/keys/id');
   check('AP5 非 GitHub 不加 443', !generic.includes('-p 443'), generic);
+}
+
+console.log('\n[AP6] 仅邀请包 + 完整 apply');
+{
+  const base = makeBase('invite-apply');
+  const home = path.join(base, '..', 'invite-apply-home');
+  const repo = path.join(ROOT, 'invite-workspace.git');
+  spawnSync('git', ['init', '--bare', repo], { encoding: 'utf8' });
+  const keyDir = path.join(ROOT, 'invite-key');
+  const remote = generateDeployKey(keyDir, 'coder');
+  const masterPub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTMASTER mmcas-master';
+  const modelerPub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTMODELER mmcas-modeler';
+  const bundle = createKeyBundle({
+    role: 'coder',
+    payload: {
+      deployKey: readFileSync(remote.key, 'utf8'),
+      apiKey: 'sk-test-invite-apply',
+      remoteKey: readFileSync(remote.key, 'utf8'),
+      masterPub,
+      remotePubkeys: { modeler: modelerPub },
+    },
+    code: 'invite-apply-code',
+    repo,
+    transportProfile: 'github-only',
+  });
+  const bundleFile = path.join(ROOT, 'invite-apply.json');
+  writeKeyBundle(bundleFile, bundle.bundle);
+  const planOnly = spawnSync(process.execPath, [CLI, '--base', base, '--mmcas-home', home,
+    '--dsh-home', path.join(home, 'dsh-home'), '--mode', 'team', '--invite', bundleFile,
+    '--invite-code', 'invite-apply-code', '--non-interactive', '--plan-only', '--json'],
+  { encoding: 'utf8', env: ENV, timeout: 120000 });
+  check('AP6 plan-only exit0', planOnly.status === 0, (planOnly.stderr || planOnly.stdout || '').slice(0, 300));
+
+  const apply = spawnSync(process.execPath, [CLI, '--apply', '--json', '--base', base,
+    '--mmcas-home', home, '--dsh-home', path.join(home, 'dsh-home')],
+  { encoding: 'utf8', env: ENV, timeout: 120000 });
+  let json = null;
+  try { json = JSON.parse(apply.stdout); } catch {}
+  check('AP6 apply exit0', apply.status === 0, (apply.stderr || apply.stdout || '').slice(0, 400));
+  check('AP6 doctor 0 fail', json && json.doctor && json.doctor.counts && json.doctor.counts.fail === 0, JSON.stringify(json && json.doctor && json.doctor.counts));
+  check('AP6 workspace 克隆', existsSync(path.join(base, 'workspace', '.git')));
+  check('AP6 邀请包 deploy key 落盘', existsSync(path.join(home, 'secrets', 'coder', 'id_ed25519')));
+  check('AP6 邀请包 remote-key 落盘', existsSync(path.join(home, 'secrets', 'coder', 'remote-key')));
+  check('AP6 运行时 master.pub', readFileSync(path.join(home, 'secrets', 'master.pub'), 'utf8').trim() === masterPub);
+  const map = JSON.parse(readFileSync(path.join(home, 'secrets', 'remote-pubkeys.json'), 'utf8'));
+  check('AP6 运行时 remote-pubkeys.json', map.modeler === modelerPub && map.coder === remote.publicKey, JSON.stringify(map));
+  check('AP6 remote-key.pub', existsSync(path.join(home, 'secrets', 'coder', 'remote-key.pub')));
+}
+
+console.log('\n[AP7] 提权 apply 复用计划中的自定义 home');
+{
+  const base = makeBase('plan-home');
+  const home = path.join(base, '..', 'plan-home-custom');
+  const dsh = path.join(base, '..', 'plan-home-dsh');
+  const repo = path.join(ROOT, 'plan-home.git');
+  spawnSync('git', ['init', '--bare', repo], { encoding: 'utf8' });
+  const plan = {
+    schemaVersion: 1,
+    mmcasVersion: '2.0.0',
+    role: 'coder',
+    mode: 'team',
+    transport: 'github-only',
+    repo,
+    mmcasHome: home,
+    dshHome: dsh,
+    secretsDir: path.join(home, 'secrets', 'coder'),
+    needsAdmin: false,
+    trial: null,
+    steps: {
+      tailscale: { enabled: false }, ssh: { enabled: false }, a2a: { enabled: false },
+      relay: { enabled: false, url: '' }, sync: { enabled: true },
+    },
+    createdAt: new Date().toISOString(),
+  };
+  writePlan(base, plan);
+  const result = spawnSync(process.execPath, [CLI, '--apply', '--json', '--base', base],
+    { encoding: 'utf8', env: ENV, timeout: 120000 });
+  let json = null;
+  try { json = JSON.parse(result.stdout); } catch {}
+  check('AP7 exit0', result.status === 0, (result.stderr || result.stdout || '').slice(0, 300));
+  check('AP7 写入计划自定义 mmcasHome', existsSync(path.join(home, 'secrets', 'coder')));
+  check('AP7 写入计划自定义 dshHome', existsSync(path.join(dsh, 'profiles', 'web', 'package.json')));
+  check('AP7 doctor 0 fail', json && json.doctor && json.doctor.counts && json.doctor.counts.fail === 0, JSON.stringify(json && json.doctor && json.doctor.counts));
 }
 
 rmSync(ROOT, { recursive: true, force: true });

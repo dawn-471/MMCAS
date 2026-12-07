@@ -13,7 +13,7 @@
 | 6 | 语义检索 embeddings API key（可选） | `<MMCAS_HOME>/memory-embed.json` 的 `apiKeyEnv` 指向的环境变量，或 dsh `.credentials.yaml` 的 `refs` | 否 | 可复用现有 provider key，也可独立一把；默认 `provider=hash` 时不需要 | 不启用语义检索即无需；吊销/缺失时自动回退 hybrid |
 | 7 | A2A token（v1.5 / v1.8.1 per-device） | 本机 `%LOCALAPPDATA%\mmcas\a2a-token.txt`；旧兼容映射 `a2a-tokens.json` / `MMCAS_A2A_TOKEN` | 否 | v2.0 安装时生成 per-device token；服务端用 `members.json` 的 SHA-256 哈希识别 device→role | 面板/CLI 轮换或吊销当前设备 token；缺失时 A2A 关闭，notices 仍可用 |
 | 8 | 专家角色 API key（Guide / Reviewer） | `<MMCAS_HOME>/guide.json` / `reviewer.json` 的 `apiKeyEnv` 指向的环境变量，或 dsh `.credentials.yaml` 的 `refs` | 否 | 可复用现有 provider key，也可各配一把 | 不启用对应角色即无需；吊销/缺失时明确报错，不静默 |
-| 9 | 加密角色密钥包（v1.8.1+） | 仓外路径（部署者指定）+ 单独传递的一次性邀请码；成员向导解密后写入 `%LOCALAPPDATA%\mmcas\secrets\<role>` | 否 | 包含 deploy key / Tailscale auth key / API key / remote key / A2A token；scrypt + AES-256-GCM | 一次性使用；过期/离职即作废邀请码与包；不得把邀请码与包放在同一仓库/日志 |
+| 9 | 加密角色密钥包（v1.8.1+） | 仓外路径（部署者指定）+ 单独传递的邀请码；成员向导解密后写入 `%LOCALAPPDATA%\mmcas\secrets\<role>`，入站公钥写入 `secrets\master.pub` / `secrets\remote-pubkeys.json` | 否 | 包含 deploy key / Tailscale auth key / API key / remote key / A2A token / 入站公钥；scrypt + AES-256-GCM | 加密 + TTL + 可吊销；当前无服务端一次性状态，同一包/码在过期前可重复导入（按“一包一设备”管理）；过期/离职即作废邀请码与包；不得把邀请码与包放在同一仓库/日志 |
 | 10 | per-device A2A token 哈希（v1.8.1+） | `members.json` 的 `a2aTokenHash`（仅 SHA-256 哈希） | 是（仅哈希） | 设备 token 明文只在 `<MMCAS_HOME>/a2a-token.txt` | 轮换后更新哈希；吊销需同步 members.json |
 | 11 | 邀请包测试夹具 | 仅 `packages/**/test-*.mjs` 中的 `sk-test` / `tskey-test` 假值 | 是（明显假值） | 不指向任何真实服务 | 不得替换为真实 key；发布前 gitleaks/verify-public-package 扫描 |
 

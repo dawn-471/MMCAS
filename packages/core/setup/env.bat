@@ -30,7 +30,8 @@ if not exist "pkg\uv\uv.exe" (
     powershell -NoProfile -Command "Expand-Archive -Force 'pkg\uv.zip' 'pkg\uv'" >nul 2>&1
   )
 )
-set "PATH=%CD%\%NODEDIR%;%CD%\pkg\git\cmd;%CD%\pkg\uv;%PATH%"
+rem PortableGit's OpenSSH tools (ssh-keygen/ssh/scp) live in usr\bin, not cmd.
+set "PATH=%CD%\%NODEDIR%;%CD%\pkg\git\cmd;%CD%\pkg\git\usr\bin;%CD%\pkg\uv;%PATH%"
 
 rem pnpm: corepack (bundled with Node 24) first, then npm global into LOCALAPPDATA.
 set "NODEBIN="

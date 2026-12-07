@@ -110,6 +110,9 @@ console.log('\n[SB6] SSH 入站脚本使用 v2.0 布局');
   check('SB6 openssh.zip 路径正确', !/\.\.\\\.\.\\pkg\\openssh\.zip/.test(ssh) && /\.\.\\\.\.\\openssh\.zip/.test(ssh), 'openssh path');
   check('SB6 读取运行时 master.pub', /LOCALAPPDATA\\mmcas\\secrets\\master\.pub/i.test(ssh));
   check('SB6 读取运行时 remote-pubkeys', /LOCALAPPDATA\\mmcas\\secrets\\remote-pubkeys\.json/i.test(ssh));
+  const apply = readFileSync(path.join(HERE, 'setup-apply.ps1'), 'utf8');
+  check('SB6 setup-apply 生成 remote-pubkeys.json', /remote-pubkeys\.json/.test(apply) && /remote-key\.pub/.test(apply));
+  check('SB6 setup-apply 使用随包 ssh-keygen', /pkg\\git\\usr\\bin\\ssh-keygen\.exe/.test(apply));
 }
 
 console.log('\n[SB5] UAC 取消返回非零');

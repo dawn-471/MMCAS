@@ -141,7 +141,7 @@ git 保底：冲突永不静默丢失，冲突文件由人类裁决。
 
 ### 5.3 分发与升级
 
-- 首次交付：单个 `MMCAS-<version>-universal.zip`（零凭据）→ 网盘/群文件；邀请包与一次性码**分渠道**单独发送。
+- 首次交付：单个 `MMCAS-<version>-universal.zip`（零凭据）→ 网盘/群文件；邀请包与邀请码**分渠道**单独发送。
 - 升级：**工作区内容**由同步守护自动 git pull；**包本体**整体替换安装目录，不动 `%LOCALAPPDATA%\mmcas`（secrets / dsh-home / trial workspace / logs）。
 - 凭据：只在运行时写入 `%LOCALAPPDATA%\mmcas\secrets\<role>`，`icacls` 去除继承（当前用户 + SYSTEM）；安装目录出现 `pkg/secrets` 即拒绝。
 - 运维：部署者经 Tailscale SSH 远程诊断修复（控制通道即运维通道）；面板/doctor 可输出结构化检查结果。
@@ -767,7 +767,7 @@ node {CORE}/taskcard/taskcard.mjs report tasks <id> --as <role> \
 ## 25. v1.8 传输 / 配对 / relay
 
 - **传输方案**：`team.transport.profile` 四选一；首次向导必须显式选择，缺依赖返回结构化 `errors[{code,field,message,fix}]`；`Transport Doctor` 复用同一批检查。
-- **成员/邀请**：`members.json`（device→person→role/captain）与 `invites.json`（只存 token 哈希）。邀请默认 24h、一次性、角色绑定；captain 邀请仅当前 captain 可发且需确认；可选下载邀请 JSON。
+- **成员/邀请**：`members.json`（device→person→role/captain）与 `invites.json`（只存 token 哈希）。面板/配对邀请默认 24h、一次性、角色绑定；captain 邀请仅当前 captain 可发且需确认；可选下载邀请 JSON。注意这与 v2.0 `keybundle` 邀请包是两套机制：后者为加密 + TTL + 可吊销，当前无服务端一次性状态。
 - **relay**：`relay-hybrid` 用 Tailscale 内 bare git remote 作为快事实源、GitHub 镜像；`relay-only` 只用 relay，panel 同步前检查备份年龄（默认 24h）并支持 `git bundle` 导出。panel 与 sync-daemon 都按 relay 优先、hybrid 失败回落 origin；真实 relay 宿主/三端验收待做。
 - **角色 preset / 切换**：`write-role-presets.mjs` 在一个 profile 内生成 modeler/coder/writer 三个 `@deepseek-ai/dsh-agent-preset`，默认 `agent-preset-registry`；`switch-role.mjs` 改 `mmcas-panel.role` + 默认 preset，并切换 skills/git author/`team.roleModels`，记录 `mmcas-active-role.json`。已有非空会话不能原地换，需新建会话并重启。
 - **公开通用包（v2.0）**：`pack.mjs` 只生成 `MMCAS-<version>-universal`（三角色资产/skills + 面板 + vendor），零凭据；`wizard.mjs` 首次选择 `team|solo`，team 通过 `keybundle.mjs` 邀请包在运行时写入 `%LOCALAPPDATA%\mmcas\secrets\<role>`；`MMCAS_MULTI_PRESET=1` 生成三 preset。旧 `--role`/`--edition team` 包被拒绝。

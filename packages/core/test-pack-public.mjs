@@ -50,6 +50,9 @@ console.log('\n[PK1] public-only 构建');
   check('PK2 含 setup-apply.ps1', existsSync(path.join(build, 'pkg', 'core', 'setup', 'setup-apply.ps1')));
   check('PK2 含 env.bat', existsSync(path.join(build, 'pkg', 'core', 'setup', 'env.bat')));
   check('PK2 不含旧 start-agent.bat', !existsSync(path.join(build, 'pkg', 'core', 'setup', 'start-agent.bat')));
+  for (const dead of ['start-sync.bat', 'doctor.bat', 'mmcas.bat']) {
+    check(`PK2 不含死启动器 ${dead}`, !existsSync(path.join(build, 'pkg', 'core', 'setup', dead)));
+  }
   check('PK2 含 demo trial workspace', existsSync(path.join(build, 'pkg', 'core', 'demo', 'trial-workspace', 'tasks', 'T-DEMO001.md')));
   check('PK2 含 workspace-repo.example', existsSync(path.join(build, 'config', 'workspace-repo.example.txt')));
   check('PK2 不含 workspace-repo.txt', !existsSync(path.join(build, 'config', 'workspace-repo.txt')));
