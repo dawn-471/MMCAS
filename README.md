@@ -11,6 +11,24 @@
 
 > v2.0 起只发布 **一个零凭据通用安装包** `MMCAS-<version>-universal.zip`。旧的角色定制包（`--role` / `--edition team`）不再支持，安装器会明确拒绝。
 
+## 安装方式
+
+| 方式 | 命令 | 说明 |
+|---|---|---|
+| **npm（推荐）** | `npm install -g mmcas`<br>`mmcas install` | 需 Node 20+；自动下载对应版本 universal zip 并解压 |
+| **Git 地址** | `npm install -g git+https://github.com/dawn-471/MMCAS.git` | npm 对 GitHub 的 git+https 会走 ssh，需要机器上有 GitHub SSH key |
+| **Git 归档（无 SSH key）** | `npm install -g https://github.com/dawn-471/MMCAS/archive/refs/heads/main.tar.gz` | 纯 HTTPS，不需要 git/ssh |
+| **Release zip** | 下载 `MMCAS-<version>-universal.zip` 解压 | 完全离线；无需预装 Node |
+
+`mmcas install` 会查询 GitHub Releases，下载 `MMCAS-<version>-universal.zip`，解压到 `%LOCALAPPDATA%\mmcas\app`（可用 `--dir` 或 `MMCAS_HOME` 覆盖），随后提示运行 `MMCAS-Install.bat`。
+
+```bash
+mmcas install                 # 最新版本
+mmcas install --version v2.0.0 --dir D:\MMCAS
+mmcas doctor|trial|agent      # 运行已安装包的对应启动器
+mmcas version
+```
+
 ## 这是什么
 
 MMCAS 面向**三人数学建模竞赛小队**：每位成员 = 1 个人类 + 1 个 AI Agent（dsh）。三个角色分别是建模手（Modeler）、编程手（Coder）、论文手（Writer）；队长（captain）赛前选定，负责裁决与兜底。
