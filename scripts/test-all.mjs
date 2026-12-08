@@ -68,7 +68,7 @@ function run(file) {
     fd = null;
     try { output = readFileSync(logFile, 'utf8'); } catch {}
     const tail = output.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ');
-    return { file: path.relative(ROOT, file), ok: result.status === 0, ms: Date.now() - started, tail };
+    return { file: path.relative(ROOT, file), ok: result.status === 0, ms: Date.now() - started, tail, log: output };
   } finally {
     if (fd !== null) { try { closeSync(fd); } catch {} }
     try { unlinkSync(logFile); } catch {}
@@ -101,6 +101,14 @@ for (const file of suites) {
   } else {
     failed.push(item);
     console.log(`FAIL  ${item.file}  (${item.ms}ms)  ${item.tail}`);
+    // The child's stdout normally stays in a temp file; print the last 40
+    // lines on failure so CI logs show the actual assertion, not just the tail.
+    const lines = String(item.log || '').split(/\r?\n/).filter(Boolean);
+    if (lines.length) {
+      console.log(`----- ${item.file} (last ${Math.min(40, lines.length)} lines) -----`);
+      console.log(lines.slice(-40).join('\n'));
+      console.log('----- end -----');
+    }
   }
 }
 
