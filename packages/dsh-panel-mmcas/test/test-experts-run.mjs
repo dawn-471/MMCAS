@@ -117,6 +117,7 @@ console.log('\n[XR2] 手动运行成功');
   check('XR2 专家记忆', /expert reviewer/.test(memoryText) && /T-001/.test(memoryText) && /audit\//.test(memoryText), memoryText.slice(-220));
   const jobLog = existsSync(path.join(WS, 'experts', 'jobs.jsonl')) ? readFileSync(path.join(WS, 'experts', 'jobs.jsonl'), 'utf8') : '';
   check('XR2 跨宿主任务日志', /"mode":"reviewer"/.test(jobLog) && /"cardId":"T-001"/.test(jobLog) && /"host":"coder"/.test(jobLog), jobLog.slice(-220));
+  check('XR2 跨宿主日志不含本机绝对路径', !/[A-Za-z]:[\\/]/.test(jobLog) && !jobLog.includes('\\Users\\'), jobLog.slice(-220));
   const notices = readdirSync(path.join(WS, 'notices')).filter((f) => f.endsWith('.md'));
   check('XR2 通知', notices.length >= 1, JSON.stringify(notices));
   const st = await status();

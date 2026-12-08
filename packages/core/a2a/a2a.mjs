@@ -177,8 +177,10 @@ async function main() {
       writeFileSync(cfg.tokensFile, JSON.stringify(cfg.tokens, null, 2) + '\n');
     };
     const masked = {};
-    for (const [tokenRole, value] of Object.entries(cfg.tokens)) {
-      masked[tokenRole] = value.length > 8 ? value.slice(0, 4) + '…' + value.slice(-4) : '…';
+    for (const tokenRole of Object.keys(cfg.tokens)) {
+      // Never print a prefix/suffix of the token: it shrinks the search space
+      // and often ends up in pasted logs.
+      masked[tokenRole] = '***';
     }
     if (!sub || sub === 'list') {
       const value = { ok: true, path: cfg.tokensFile, roles: Object.keys(cfg.tokens), masked };

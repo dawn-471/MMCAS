@@ -47,6 +47,7 @@ write(path.join(HOME, 'mmcas-skills.json'), JSON.stringify({ version: 1, role: '
 skill(SKILLS_ROOT, 'writer', 'mm-new');
 skill(SKILLS_ROOT, 'writer', 'mm-second');
 skill(SKILLS_ROOT, 'modeler', 'mm-old');
+skill(SKILLS_ROOT, 'coder', 'mm-coder');
 write(SYNC, JSON.stringify({ repoDir: 'x', authorName: 'mmcas-modeler', authorEmail: 'modeler@mmcas.local' }, null, 2) + '\n');
 
 console.log('\n[RS1] 角色切换闭环');
@@ -98,6 +99,19 @@ console.log('\n[RS3] 无 skills 根时仍可切 profile');
   write(path.join(other, 'profiles', 'web', 'cordis.patch.yml'), '- id: mmcas-panel\n  name: link\n  config:\n    role: coder\n');
   const result = switchRole({ home: other, role: 'writer', profiles: ['web'], skillsDir: path.join(ROOT, 'missing'), syncConfig: '' });
   check('RS3 成功', result.ok === true && result.profiles[0].ok === true, JSON.stringify(result).slice(0, 300));
+}
+
+console.log('\n[RS4] 无 skills manifest 的旧安装按 profile 角色清理');
+{
+  const legacyHome = path.join(ROOT, 'legacy');
+  write(path.join(legacyHome, 'profiles', 'web', 'cordis.patch.yml'), '- id: mmcas-panel\n  config:\n    role: coder\n');
+  write(path.join(legacyHome, 'skills', 'mm-coder', 'SKILL.md'), '---\nname: mm-coder\n---\n');
+  const result = switchRole({ home: legacyHome, role: 'writer', profiles: ['web'], skillsDir: SKILLS_ROOT });
+  check('RS4 切换成功', result.ok === true, JSON.stringify(result).slice(0, 240));
+  check('RS4 旧 coder 技能移除', !existsSync(path.join(legacyHome, 'skills', 'mm-coder')));
+  check('RS4 新 writer 技能复制', existsSync(path.join(legacyHome, 'skills', 'mm-new', 'SKILL.md')));
+  const manifest = JSON.parse(read(path.join(legacyHome, 'mmcas-skills.json')));
+  check('RS4 写了 skills 清单', manifest.role === 'writer' && manifest.skills.includes('mm-new'), JSON.stringify(manifest));
 }
 
 try { rmSync(ROOT, { recursive: true, force: true }); } catch {}

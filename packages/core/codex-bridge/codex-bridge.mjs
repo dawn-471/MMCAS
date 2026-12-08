@@ -47,7 +47,7 @@
 
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -70,6 +70,7 @@ const DEFAULTS = {
   logFile: '',
   cwd: '',
   dumpRequests: false,
+  authToken: '',
 };
 
 // ── 配置 ────────────────────────────────────────────────
@@ -97,6 +98,9 @@ function loadConfig() {
   const cfg = { ...DEFAULTS, ...file };
   if (args.port) cfg.port = Number(args.port);
   if (args.host) cfg.host = String(args.host);
+  if (args.token) cfg.authToken = String(args.token);
+  if (process.env.MMCAS_BRIDGE_TOKEN) cfg.authToken = String(process.env.MMCAS_BRIDGE_TOKEN);
+  cfg.authToken = String(cfg.authToken || '').trim();
   cfg.models = cfg.models.map((m) => (typeof m === 'string' ? { id: m, name: m } : m));
   return cfg;
 }
@@ -650,9 +654,24 @@ function main() {
   const known = new Map(cfg.models.map((m) => [m.id, m]));
   let inFlight = 0;
 
+  function bridgeTokenOk(req) {
+    if (!cfg.authToken) return true;
+    const header = String(req.headers.authorization || '');
+    const got = header.startsWith('Bearer ') ? header.slice(7) : String(req.headers['x-mmcas-token'] || '');
+    const a = Buffer.from(got, 'utf8');
+    const b = Buffer.from(cfg.authToken, 'utf8');
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
   const server = http.createServer(async (req, res) => {
     let url;
     try { url = new URL(req.url, `http://${req.headers.host || 'localhost'}`); } catch { url = new URL('http://x/'); }
+
+    if (!bridgeTokenOk(req) && url.pathname !== '/health') {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: { message: 'unauthorized' } }));
+      return;
+    }
 
     if (req.method === 'GET' && url.pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });

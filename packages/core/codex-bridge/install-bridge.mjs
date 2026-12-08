@@ -34,7 +34,9 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { randomBytes } from 'node:crypto';
 import { upsertEntry, readText, writeText, ensureProfileScaffold } from '../profile-patch.mjs';
+import { applyWindowsAcl } from '../secrets/store.mjs';
 
 function arg(name, def) {
   const i = process.argv.indexOf(`--${name}`);
@@ -144,6 +146,7 @@ name = "packycode"
 requires_openai_auth = true
 wire_api = "responses"
 `;
+const bridgeToken = randomBytes(24).toString('base64url');
 const bridgeJson =
   JSON.stringify(
     {
@@ -154,6 +157,7 @@ const bridgeJson =
       proxy: PROXY,
       timeoutMs: 600000,
       logFile: path.join(MMCAS_HOME, 'logs', 'codex-bridge.log').replace(/\\/g, '/'),
+      authToken: bridgeToken,
     },
     null,
     2,
@@ -203,14 +207,17 @@ const legacyText = existsSync(settingsPath) ? readFileSync(settingsPath, 'utf8')
 const legacyNew = legacyText !== null ? setYamlSection(legacyText, 'llm-pi-ai', piAiLines) : null;
 
 if (DRY) {
-  console.log('--- codex-home/auth.json ---\n' + authJson.replace(/"sk-[^"]+"/, '"sk-***"'));
+  // The key format is not guaranteed to start with sk-; redact the whole field.
+  const safeAuth = JSON.parse(authJson);
+  if (safeAuth.OPENAI_API_KEY) safeAuth.OPENAI_API_KEY = '<redacted>';
+  console.log('--- codex-home/auth.json ---\n' + JSON.stringify(safeAuth, null, 2));
   console.log('--- codex-home/config.toml ---\n' + configToml);
-  console.log('--- codex-bridge.json ---\n' + bridgeJson);
+  console.log('--- codex-bridge.json ---\n' + bridgeJson.replace(/"authToken": "[^"]+"/, '"authToken": "***"'));
   for (const item of profilePatches) {
     console.log(`--- ${item.profile} ${item.patchFile} ---\n` + item.patch);
   }
   if (legacyNew !== null) console.log('--- settings.yaml 追加段（legacy 兼容） ---\n' + legacyNew);
-  console.log('--- .credentials.yaml 追加 ---\nrefs:\n  MMCAS_CODEXBRIDGE_KEY: dummy-bridge-token');
+  console.log('--- .credentials.yaml 追加 ---\nrefs:\n  MMCAS_CODEXBRIDGE_KEY: <bridge-token>');
   process.exit(0);
 }
 
@@ -227,8 +234,10 @@ for (const item of profilePatches) writeText(item.patchFile, item.patch);
 if (legacyNew !== null) writeFileSync(settingsPath, legacyNew, 'utf8');
 
 const credText = existsSync(credPath) ? readFileSync(credPath, 'utf8') : 'version: 1\nrefs:\n';
-const newCred = ensureKeyInRefs(credText, 'MMCAS_CODEXBRIDGE_KEY', 'dummy-bridge-token');
+const newCred = ensureKeyInRefs(credText, 'MMCAS_CODEXBRIDGE_KEY', bridgeToken);
 writeFileSync(credPath, newCred, 'utf8');
+try { applyWindowsAcl(codexHome, { recursive: true }); } catch {}
+try { applyWindowsAcl(MMCAS_HOME); } catch {}
 
 console.log('[install-bridge] 已写入：');
 console.log(`  ${path.join(codexHome, 'auth.json')}`);

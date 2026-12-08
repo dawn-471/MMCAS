@@ -35,7 +35,7 @@ v2.0 另外提供 **面板试用（solo / trial）**：只安装 dsh 面板 + �
 ### 3. 队长 / 部署者
 
 1. 准备一个私有 git 工作区仓（GitHub 或其他可达 remote）。
-2. 用 `keybundle` 生成加密、带 TTL、可吊销的邀请包与邀请码（见 [docs/invite.md](docs/invite.md)）。
+2. 用 `keybundle` 生成加密、带 TTL、元数据认证和 Ed25519 签名的邀请包与邀请码（密钥可轮换/吊销；见 [docs/invite.md](docs/invite.md)）。
 3. 把 `MMCAS-<version>-universal.zip`、邀请包、邀请码分别发给成员。
 4. 成员安装完成后用 `MMCAS-doctor.bat` 验收。
 
@@ -69,7 +69,7 @@ mmcas doctor --json
 - 安装包内**没有** `pkg/secrets`、deploy key、auth key、API key 或 A2A token。
 - 团队凭据统一存放在 `%LOCALAPPDATA%\mmcas\secrets\<role>\`，安装时用 `icacls` 收紧为当前用户 + SYSTEM。
 - 模型 API key 通过 dsh `.credentials.yaml` 的 `MMCAS_PROVIDER_KEY` 引用，不写回 `providers.yaml` 明文。
-- 邀请码加密、带 TTL、可吊销；当前没有服务端一次性状态，请按“一包一设备”管理。错误/过期邀请包不会落任何 secrets。
+- 邀请包加密且元数据（TTL/角色/repo/transport）受 AES-GCM 认证，v2.0 起使用 Ed25519 部署者签名；成员用 `--invite-signer` 校验。当前没有服务端一次性状态，请按“一包一设备”管理。吊销请轮换/吊销包内的 deploy key、Tailscale auth key 与 API key。
 - 发现泄露请按 [docs/security.md](docs/security.md) 处置。
 
 ## 功能特性

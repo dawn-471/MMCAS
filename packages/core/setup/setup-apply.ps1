@@ -22,7 +22,10 @@ try {
   $plan = Get-Content -LiteralPath $planPath -Raw -Encoding UTF8 | ConvertFrom-Json
   $role = [string]$plan.role
   $mode = [string]$plan.mode
+  if (@('modeler', 'coder', 'writer') -notcontains $role) { throw "install-plan role 非法: $role" }
+  if (@('team', 'solo') -notcontains $mode) { throw "install-plan mode 非法: $mode" }
   $mmcasHome = if ($plan.mmcasHome) { [string]$plan.mmcasHome } else { Join-Path $env:LOCALAPPDATA 'mmcas' }
+  if (-not [System.IO.Path]::IsPathRooted($mmcasHome)) { throw "install-plan mmcasHome 必须是绝对路径: $mmcasHome" }
   $secrets = Join-Path $mmcasHome ("secrets\" + $role)
 
   function Find-CoreScript([string]$Name) {
@@ -36,31 +39,58 @@ try {
   if ($plan.steps.tailscale.enabled -eq $true) {
     $ts = 'C:\Program Files\Tailscale\tailscale.exe'
     if (-not (Test-Path -LiteralPath $ts)) {
+      $cmd = Get-Command tailscale.exe -ErrorAction SilentlyContinue
+      if ($cmd) { $ts = $cmd.Source }
+    }
+    if (-not (Test-Path -LiteralPath $ts)) {
       $msi = Join-Path $root 'pkg\tailscale.msi'
       if (Test-Path -LiteralPath $msi) {
         Write-Log 'Installing Tailscale MSI (silent)'
         $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('"' + $msi + '"'), '/qn') -Wait -PassThru
         if ($proc.ExitCode -ne 0) { Write-Log ("Tailscale MSI exit code: " + $proc.ExitCode) }
         for ($i = 0; $i -lt 12 -and -not (Test-Path -LiteralPath $ts); $i++) { Start-Sleep -Seconds 5 }
-      } else {
-        Write-Log 'pkg\tailscale.msi missing; skipping automatic install'
-      }
-    }
-    if (Test-Path -LiteralPath $ts) {
-      & $ts ip -4 *> $null
-      if ($LASTEXITCODE -ne 0) {
-        $keyFile = Join-Path $secrets 'authkey.txt'
-        if (Test-Path -LiteralPath $keyFile) {
-          $key = (Get-Content -LiteralPath $keyFile -Raw).Trim()
-          & $ts up ("--authkey=" + $key) ("--hostname=mmcas-" + $role)
-          if ($LASTEXITCODE -ne 0) { throw 'Tailscale up failed' }
-          Write-Log 'Tailscale is online'
-        } else {
-          Write-Log 'Tailscale authkey missing; run tailscale up manually'
+        if (-not (Test-Path -LiteralPath $ts)) {
+          $cmd = Get-Command tailscale.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $ts = $cmd.Source }
         }
       } else {
-        Write-Log 'Tailscale already online'
+        throw '传输方案需要 Tailscale，但未找到 tailscale.exe，且包内缺少 pkg\tailscale.msi；请安装 Tailscale 后重试'
       }
+    }
+    if (-not (Test-Path -LiteralPath $ts)) {
+      throw '传输方案需要 Tailscale，但 tailscale.exe 安装后仍不可用；请手动安装 Tailscale 后重试'
+    }
+    & $ts ip -4 *> $null
+    if ($LASTEXITCODE -ne 0) {
+      $keyFile = Join-Path $secrets 'authkey.txt'
+      if (Test-Path -LiteralPath $keyFile) {
+        $key = (Get-Content -LiteralPath $keyFile -Raw).Trim()
+        # Keep the auth key out of the process command line (visible to other
+        # local users/EDR); Tailscale reads TS_AUTHKEY from the environment.
+        $previousAuthKey = $env:TS_AUTHKEY
+        $tsExit = 1
+        $env:TS_AUTHKEY = $key
+        try {
+          & $ts up ("--hostname=mmcas-" + $role)
+          $tsExit = $LASTEXITCODE
+        } finally {
+          if ($null -ne $previousAuthKey) { $env:TS_AUTHKEY = $previousAuthKey }
+          else { Remove-Item Env:TS_AUTHKEY -ErrorAction SilentlyContinue }
+        }
+        if ($tsExit -ne 0) { throw 'Tailscale up failed; 请检查 authkey 是否有效/过期' }
+        $online = $false
+        for ($i = 0; $i -lt 10; $i++) {
+          & $ts ip -4 *> $null
+          if ($LASTEXITCODE -eq 0) { $online = $true; break }
+          Start-Sleep -Seconds 1
+        }
+        if (-not $online) { throw 'Tailscale up returned success but the node has no IPv4 tailnet address' }
+        Write-Log 'Tailscale is online'
+      } else {
+        throw '传输方案需要 Tailscale 在线，但 secrets 中缺少 authkey.txt；请在邀请包中携带 auth key 或使用 --tailscale-authkey'
+      }
+    } else {
+      Write-Log 'Tailscale already online'
     }
   }
 
@@ -104,12 +134,26 @@ try {
     }
     $ssh = Find-CoreScript 'enable-ssh.ps1'
     if ($ssh) {
-      & powershell -NoProfile -ExecutionPolicy Bypass -File $ssh
-      if ($LASTEXITCODE -ne 0) { Write-Log 'enable-ssh.ps1 reported a failure (SSH is optional)' }
+      $previousMmcasHome = $env:MMCAS_HOME
+      try {
+        $env:MMCAS_HOME = $mmcasHome
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $ssh
+        if ($LASTEXITCODE -ne 0) { Write-Log 'enable-ssh.ps1 reported a failure' }
+      } finally {
+        $env:MMCAS_HOME = $previousMmcasHome
+      }
     }
     if (Test-Path -LiteralPath $remoteKey) {
       $remoteDir = Join-Path $mmcasHome ("remote-keys\" + $role)
       New-Item -ItemType Directory -Path $remoteDir -Force | Out-Null
+      # This is a copy of a private key outside secrets\; give it the same
+      # restrictive DACL before the file is created so it inherits it.
+      try {
+        $secretsAcl = Get-Acl -LiteralPath $secrets
+        Set-Acl -LiteralPath $remoteDir -AclObject $secretsAcl
+      } catch {
+        Write-Log 'WARN: could not tighten remote-keys ACL'
+      }
       Copy-Item -LiteralPath $remoteKey -Destination (Join-Path $remoteDir ("mmcas-" + $role)) -Force
       if (Test-Path -LiteralPath $remotePub) {
         Copy-Item -LiteralPath $remotePub -Destination (Join-Path $remoteDir ("mmcas-" + $role + '.pub')) -Force
@@ -121,7 +165,7 @@ try {
   if ($plan.steps.a2a.enabled -eq $true) {
     $a2a = Find-CoreScript 'enable-a2a.ps1'
     if ($a2a) {
-      $port = 19400
+      $port = if ($plan.a2aPort) { [int]$plan.a2aPort } elseif ($env:MMCAS_A2A_PORT) { [int]$env:MMCAS_A2A_PORT } else { 19400 }
       & powershell -NoProfile -ExecutionPolicy Bypass -File $a2a -Port $port
       if ($LASTEXITCODE -ne 0) { Write-Log 'A2A firewall rule failed (optional)' }
     }

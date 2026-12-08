@@ -12,7 +12,7 @@
 - **首启向导**：`wizard.mjs` 支持 `team|solo`、邀请包/手动 deploy key、API key、安装计划、apply 与断点续跑；`MMCAS-Install.bat` 两阶段启动，仅在需要 Tailscale/SSH 时提权。
 - **面板试用（solo）**：`MMCAS-Trial.bat` 安装面板 + 本地演示工作区，无 API key/UAC/同步/专家/A2A。
 - **运行时密钥库**：`%LOCALAPPDATA%\mmcas\secrets\<role>`，原子写 + `icacls` 收紧；`pkg/secrets` 在安装目录内被拒绝。
-- **邀请码运行时导入**：部署者 `keybundle create` 生成加密邀请包 + 码（TTL + 可吊销；当前无服务端一次性状态），成员向导导入；邀请码不入日志/计划/安装包。
+- **邀请码运行时导入**：部署者 `keybundle create` 生成加密邀请包 + 码（keybundle v2：TTL + 元数据认证；当前无服务端一次性状态），成员向导导入；邀请码不入日志/计划/安装包。
 - **入站 SSH 公钥闭环**：`keybundle create` 可携带 `--master-pub` / `--remote-pubkeys`（`--remote-key` 自动读取 `.pub`）；成员向导写入 `secrets\master.pub` 与 `secrets\remote-pubkeys.json`，`setup-apply.ps1` 在提权/续跑时兜底生成，`enable-ssh.ps1` 注入 `administrators_authorized_keys`。
 - **doctor 重构**：`doctor-lib.mjs` + `--json` + `--mode team|solo` + `--fix` 安全修复；新增 node-version/install-layout/secrets-dir/workspace-remote/transport/provider-key 检查。
 - **`mmcas` CLI**：`setup/trial/doctor/repair/invite/update/version`，安装后加入用户 PATH。
@@ -25,6 +25,32 @@
 - **setup 两阶段**：先解压 Node + `wizard --plan-only`，按 `needsAdmin` 决定是否提权；elevated 阶段只执行系统步骤并复用已落地的 secrets。
 - **provider key**：`switch-provider` 支持 `--api-key-file`，通过 dsh `.credentials.yaml` 的 `MMCAS_PROVIDER_KEY` 引用；`providers.yaml` 只保留占位符。
 - **A2A token**：安装时生成 per-device token，`members.json` 只存 SHA-256 哈希。
+
+### 修复
+
+- **安全/隐私审计加固（2026-12-07–08）**：
+  - 面板 standalone 数据面拒绝浏览器 `Origin`、移除 CORS `*`，并支持 `MMCAS_PANEL_TOKEN`；终端/执行端点不再可被跨站页面驱动。
+  - `team.json`/邀请包中的 Git URL 增加 scheme/前导 `-` 校验和 `--` 参数边界，阻断 `--upload-pack` 选项注入；`git ls-remote`/`git clone` 回归覆盖。
+  - 任务卡 `id` 只允许安全字符，阻断 `tasks/` 之外的路径穿越读写/删除。
+  - `icacls` 收紧先 `/reset` 再授权，doctor 按 SID 白名单校验；显式 `Everyone`/其他 ACE 会 FAIL。
+  - 邀请包支持 Ed25519 签名，向导默认要求 `--invite-signer`；入站 SSH 公钥只接受单个合法 OpenSSH key，未签名包不导入。
+  - 审核/指导 endpoint 默认限制本机，`apiKeyEnv` 固定枚举；memory embeddings 只允许 `*EMBED_KEY`。
+  - `sync-daemon` 入库前扫描凭据文件/内容，命中即阻断自动提交/推送；邀请包、`.ppk`、加密私钥也纳入阻断。
+  - 共享仓库 PII 收口：专家 `jobs.jsonl`、notices、`sync/transfer-*.json` 不再写本机绝对路径；`team.json`/relay URL 拒绝内嵌用户名/密码/令牌；`pack`/`test-all-mapped` 排除运行时凭据与本机状态。
+  - Tailscale auth key 改用 `TS_AUTHKEY` 环境变量传递，不再出现在进程命令行；`keybundle open` 与 `remote-keys` 兼容目录同步收紧 ACL；`install-bridge --dry-run` 不再按 `sk-` 前缀猜测而泄露 key。
+  - 审核/指导与 embeddings 的远程 endpoint 强制 HTTPS（或本机回环），CLI 路径与面板同一围栏。
+  - codex-bridge 增加 bearer token；vendor 二进制加入 SHA-256 校验清单；`pack` 拒绝在旧 `build/` 凭据目录旁生成发布物。
+- **GitHub SSH-over-443 主机错误**：`buildSshCommand` / `update-ssh-command` 不再把 `github.com` 指向 HTTPS 端口；改为 `-p 443 -o HostName=ssh.github.com`，非 GitHub 远端不再注入 443。doctor 会拒绝旧的 `github.com:443` 写法，避免假绿。
+- **发布包清理**：`pack.mjs` 与 `verify-public-package` 排除并阻断 `test/`、`test-*.mjs` 进入公开包。
+- **测试稳定性**：终端面板 dispose 关闭 keep-alive 连接，`test-terminal-panel` 显式退出，避免偶发 180s 挂起。
+- **启动器模式校验**：`MMCAS-Agent.bat` 校验 plan.mode=team，solo 安装误点会提示改用 `MMCAS-Trial.bat`。
+- **交互式安装闭环**：双击向导现在询问 `team|solo`、邀请包/邀请码或工作区 Git URL；team plan 缺 repo 会在 plan 阶段拒绝，不再留下半成品 workspace。
+- **邀请包元数据认证**：keybundle v2 用 AES-GCM AAD 覆盖 TTL/role/repo/transport，篡改或旧版 v1 包会被拒绝。
+- **`mmcas` CLI 运行环境**：自动注入随包 Node/PortableGit/uv/ssh-keygen 与 pnpm-global PATH，并复用 install-plan 的自定义 mmcasHome/dshHome。
+- **传输就绪体检**：手工 doctor 校验 Tailscale 在线、sshd running、relay 可达；setup 提权阶段不再在 Tailscale 未就绪时假成功，`--tailscale-authkey` 会写入运行时 secrets。
+- **A2A / 角色切换**：roster 认领/角色切换后发布 per-device token 哈希并重启 A2A；write-config 写入 skills manifest，旧安装切换角色时按 profile 角色清理旧 skills。
+- **发布包/测试稳定性**：公开包补 LICENSE/README/docs；测试跑器用文件重定向输出，避免 PTY 子进程持有管道造成 300s 假超时。
+- **`write-config` 重跑更新 panel**：修复已有 `mmcas-panel` 时 `panelScalars` 未传入导致的 workspaceDir/coreDir/a2aPort 不更新；github-only 安装显式写 `a2a: false`。
 
 ### 移除
 

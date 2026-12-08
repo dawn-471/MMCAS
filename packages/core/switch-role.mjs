@@ -60,10 +60,10 @@ function resolveSyncConfig(options = {}) {
   return candidates.find((file) => existsSync(file)) || '';
 }
 
-function applySkills({ home, role, skillsRoot, dryRun }) {
+function applySkills({ home, role, previousRole = '', skillsRoot, dryRun }) {
   const manifestFile = path.join(home, 'mmcas-skills.json');
   const manifest = readJson(manifestFile) || {};
-  const prevRole = String(manifest.role || '');
+  const prevRole = String(manifest.role || previousRole || '');
   const installed = Array.isArray(manifest.skills) ? manifest.skills : [];
   const skillsDir = path.join(home, 'skills');
   let remove = installed;
@@ -115,11 +115,17 @@ export function switchRole({ home, role, profiles = ['web'], stateFile, skillsDi
   if (!home) return { ok: false, errors: ['--home 必填'] };
   if (!PRESET_ROLES.includes(role)) return { ok: false, errors: [`非法 role: ${role}`] };
   const results = [];
+  const stateBefore = readJson(stateFile || path.join(home, 'mmcas-active-role.json'));
+  let previousRole = String(stateBefore?.role || '');
   for (const profile of profiles) {
     const file = path.join(home, 'profiles', profile, 'cordis.patch.yml');
     if (!existsSync(file)) { results.push({ profile, ok: false, error: `profile 不存在: ${file}` }); continue; }
     let patch = readText(file, '# MMCAS profile patch\n[]\n');
     if (!getEntry(patch, 'mmcas-panel')) { results.push({ profile, ok: false, error: `缺少 mmcas-panel: ${file}` }); continue; }
+    if (!previousRole) {
+      const match = /^\s+role:\s*(modeler|coder|writer)\b/m.exec(getEntry(patch, 'mmcas-panel') || '');
+      if (match) previousRole = match[1];
+    }
     patch = setEntryConfigScalars(patch, 'mmcas-panel', { role });
     if (getEntry(patch, 'agent-preset-registry')) {
       patch = setEntryConfigScalars(patch, 'agent-preset-registry', { default: role });
@@ -131,7 +137,7 @@ export function switchRole({ home, role, profiles = ['web'], stateFile, skillsDi
     results.push({ profile, ok: true, file });
   }
   const skillsRoot = resolveSkillsRoot({ skillsDir });
-  const skills = applySkills({ home, role, skillsRoot, dryRun });
+  const skills = applySkills({ home, role, previousRole, skillsRoot, dryRun });
   const sync = applySyncAuthor({ syncConfig: syncConfig || resolveSyncConfig(), role, dryRun });
   const state = stateFile || path.join(home, 'mmcas-active-role.json');
   if (!dryRun) {

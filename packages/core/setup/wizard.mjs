@@ -8,7 +8,7 @@
  *
  * Exit codes: 0 success, 1 needs user action (DSH/admin/key), 2 invalid args.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -17,6 +17,7 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from './doctor-lib.mjs';
 import { validateTransport } from '../team/transport.mjs';
+import { validateGitUrl } from '../team/git-url.mjs';
 import { KEY_BUNDLE_FILES, openKeyBundle, readKeyBundle, writeKeyBundleFiles } from '../team/keybundle.mjs';
 import { applyWindowsAcl, ensureRoleSecretsDir, readSecret, writeSecret } from '../secrets/store.mjs';
 import {
@@ -24,6 +25,9 @@ import {
   readText, setEntryConfigScalars, upsertEntry, writeText, yamlScalar,
 } from '../profile-patch.mjs';
 import { normalizeTransport } from '../team/transport.mjs';
+import { buildSshCommand, isSshRemote } from './ssh-command.mjs';
+
+export { buildSshCommand, isSshRemote } from './ssh-command.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -33,12 +37,17 @@ export const TRANSPORTS = ['github-only', 'tailscale-hybrid', 'relay-hybrid', 'r
 
 const VALUE_FLAGS = new Set([
   'base', 'mmcas-home', 'dsh-home', 'role', 'mode', 'transport', 'repo',
-  'invite', 'invite-code', 'invite-code-file', 'api-key-file',
+  'invite', 'invite-code', 'invite-code-file', 'api-key-file', 'invite-signer',
   'tailscale-authkey', 'trial-workspace', 'relay-url', 'relay-host',
 ]);
 const BOOLEAN_FLAGS = new Set([
-  'non-interactive', 'plan-only', 'apply', 'generate-deploy-key', 'json', 'yes', 'online', 'help',
+  'non-interactive', 'plan-only', 'apply', 'generate-deploy-key', 'json', 'yes', 'online', 'help', 'skip-api-key',
+  'require-signed-invite', 'allow-unsigned-invite',
 ]);
+
+function localDeviceId() {
+  return String(process.env.MMCAS_DEVICE_ID || os.hostname()).trim();
+}
 
 function defaultMmcasHome() {
   if (process.env.MMCAS_HOME) return path.resolve(process.env.MMCAS_HOME);
@@ -77,11 +86,15 @@ export function parseArgs(argv = process.argv.slice(2)) {
     dshHome: path.resolve(raw.dshHome || path.join(mmcasHome, 'dsh-home')),
     role: raw.role || null,
     mode: raw.mode || 'team',
+    modeExplicit: raw.mode !== undefined,
     transport: raw.transport || null,
     repo: raw.repo || null,
     invite: raw.invite ? path.resolve(raw.invite) : null,
     inviteCode: raw.inviteCode || null,
     inviteCodeFile: raw.inviteCodeFile ? path.resolve(raw.inviteCodeFile) : null,
+    inviteSigner: raw.inviteSigner ? path.resolve(raw.inviteSigner) : null,
+    requireSignedInvite: raw.allowUnsignedInvite === true ? false : true,
+    allowUnsignedInvite: raw.allowUnsignedInvite === true,
     apiKeyFile: raw.apiKeyFile ? path.resolve(raw.apiKeyFile) : null,
     tailscaleAuthKey: raw.tailscaleAuthkey ? path.resolve(raw.tailscaleAuthkey) : null,
     trialWorkspace: raw.trialWorkspace ? path.resolve(raw.trialWorkspace) : path.join(mmcasHome, 'trial', 'workspace'),
@@ -96,6 +109,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     json: raw.json === true,
     yes: raw.yes === true,
     online: raw.online === true,
+    skipApiKey: raw.skipApiKey === true,
     help: raw.help === true,
     positional: raw.positional || null,
   };
@@ -114,9 +128,20 @@ function printResults(results) {
   }
 }
 
+let askRl = null;
+function askInterface() {
+  if (!askRl) askRl = createInterface({ input: process.stdin, output: process.stdout });
+  return askRl;
+}
+function closeAsk() {
+  if (askRl) {
+    try { askRl.close(); } catch {}
+    askRl = null;
+  }
+}
 async function ask(question) {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  try { return (await rl.question(question)).trim(); } finally { rl.close(); }
+  const answer = await askInterface().question(question);
+  return String(answer ?? '').trim();
 }
 
 export async function resolveTransport(args) {
@@ -136,7 +161,18 @@ export async function resolveTransport(args) {
   if (transport.startsWith('relay') && !relayUrl && !relayHost) {
     if (args.nonInteractive) throw new Error('relay 方案需要 --relay-url 或 --relay-host');
     relayUrl = await ask('Relay URL（ssh://host/path 或 https://host）: ');
+    if (!relayUrl) throw new Error('relay 方案需要 relay URL 或 host');
   }
+  // Every team transport still needs a workspace repository. relay-only uses
+  // the relay bare repository here; relay-hybrid/tailscale-hybrid/github-only
+  // use the GitHub (or other reachable) origin.
+  if (!String(args.repo || '').trim()) {
+    if (args.nonInteractive) throw new Error('team 模式需要 --repo（工作区 Git URL；relay-only 填 relay bare 仓地址）');
+    args.repo = (await ask(transport === 'relay-only'
+      ? 'Relay 工作区 Git URL（init-relay.ps1 输出的地址）: '
+      : '工作区 Git URL（git@host:org/repo.git 或 https://...）: ')).trim();
+  }
+  if (!String(args.repo || '').trim()) throw new Error('工作区 Git URL 不能为空；请填写 --repo 或使用邀请包');
   const team = {
     repo: args.repo || '',
     tailscale: { enabled: transport !== 'github-only' },
@@ -148,6 +184,7 @@ export async function resolveTransport(args) {
 }
 
 async function askHidden(question) {
+  closeAsk();
   if (process.platform === 'win32') {
     const script = [
       `$s = Read-Host -AsSecureString '${question.replace(/'/g, "''")}'`,
@@ -168,6 +205,7 @@ async function askHidden(question) {
 
 export function resolveApiKey(args) {
   if (args.mode === 'solo') return null;
+  if (args.skipApiKey) return null;
   if (args.apiKeyFile) {
     if (!existsSync(args.apiKeyFile)) throw new Error(`--api-key-file 不存在：${args.apiKeyFile}`);
     const key = readFileSync(args.apiKeyFile, 'utf8').trim();
@@ -185,9 +223,10 @@ export async function collectApiKey(args) {
   const resolved = resolveApiKey(args);
   if (!resolved) return null;
   if (resolved.key) return resolved;
-  const key = await askHidden('模型 API key（输入不回显）: ');
-  if (!key) throw new Error('模型 API key 不能为空');
-  return { key, source: 'interactive' };
+  const key = await askHidden('模型 API key（输入不回显，留空稍后在 dsh 中配置）: ');
+  // The model key is optional for team onboarding: the panel can configure it
+  // later, and a missing key is reported by doctor as WARN rather than FAIL.
+  return key ? { key, source: 'interactive' } : { key: null, source: 'interactive' };
 }
 
 export function writeApiKey(args, key) {
@@ -227,6 +266,13 @@ export function buildPlan(args, context = {}) {
   const invite = context.invite || null;
   const transport = mode === 'solo' ? null : args.transport;
   const repo = mode === 'solo' ? null : (args.repo || (invite && invite.meta && invite.meta.repo) || null);
+  if (mode === 'team' && !String(repo || '').trim()) {
+    throw new Error('team 安装计划缺少工作区 Git URL；请提供 --repo 或邀请包 meta.repo');
+  }
+  if (mode === 'team') {
+    const checkedRepo = validateGitUrl(repo);
+    if (!checkedRepo.ok) throw new Error(`工作区 Git URL 非法：${checkedRepo.error}`);
+  }
   const tailscale = mode === 'team' && transport !== 'github-only';
   const relay = mode === 'team' && Boolean(transport && transport.startsWith('relay'));
   const secretsDir = mode === 'team' ? path.join(args.mmcasHome, 'secrets', role) : null;
@@ -255,6 +301,7 @@ export function buildPlan(args, context = {}) {
     mmcasHome: args.mmcasHome,
     dshHome: args.dshHome,
     secretsDir,
+    a2aPort: Number(args.a2aPort || process.env.MMCAS_A2A_PORT || 19400),
     needsAdmin: tailscale,
     trial: mode === 'solo' ? { workspace: args.trialWorkspace } : null,
     steps,
@@ -284,7 +331,18 @@ export function readInvite(args) {
     ? readFileSync(args.inviteCodeFile, 'utf8').trim()
     : '');
   if (!code) throw new Error('邀请包需要 --invite-code 或 --invite-code-file');
-  const opened = openKeyBundle(info.bundle, code);
+  const signer = args.inviteSigner
+    ? (existsSync(args.inviteSigner) ? readFileSync(args.inviteSigner, 'utf8') : '')
+    : '';
+  if (args.inviteSigner && !signer) throw new Error(`--invite-signer 文件不存在：${args.inviteSigner}`);
+  const requireSigned = args.requireSignedInvite !== false;
+  if (requireSigned && !signer) {
+    throw new Error('邀请包必须校验部署者签名：请提供 --invite-signer <公钥.pem>；如确需旧包，显式加 --allow-unsigned-invite');
+  }
+  const opened = openKeyBundle(info.bundle, code, Date.now(), {
+    trustedSigner: signer,
+    requireSigned,
+  });
   if (!opened.ok) throw new Error(`${opened.error}；请向部署者重新生成邀请包`);
   if (args.role && opened.role !== args.role) {
     throw new Error(`邀请包角色 ${opened.role} 与 --role ${args.role} 不一致`);
@@ -302,7 +360,7 @@ export function writeInviteSecrets(opened, secretsDir, options = {}) {
     }));
   }
   const files = writeKeyBundleFiles(secretsDir, payload);
-  applyWindowsAcl(secretsDir);
+  applyWindowsAcl(secretsDir, { recursive: true });
   return files;
 }
 
@@ -310,6 +368,15 @@ function writeSecretIfChanged(mmcasHome, role, name, value) {
   const current = readSecret(mmcasHome, role, name);
   if (current !== null && current.replace(/\r\n/g, '\n') === String(value).replace(/\r\n/g, '\n')) return false;
   writeSecret(mmcasHome, role, name, value);
+  return true;
+}
+
+function writeTailscaleAuthKey(args, plan, mmcasHome, role) {
+  const file = args.tailscaleAuthKey || plan?.steps?.tailscale?.authKeyFile || '';
+  if (!file || !existsSync(file)) return false;
+  const value = readFileSync(file, 'utf8').trim();
+  if (!value) return false;
+  writeSecretIfChanged(mmcasHome, role, 'authKey', value + '\n');
   return true;
 }
 
@@ -341,7 +408,7 @@ export function generateDeployKey(secretsDir, role = 'device', options = {}) {
   if (result.error || result.status !== 0) {
     throw new Error(`ssh-keygen 生成失败：${result.error?.message || result.stderr || `exit ${result.status}`}`);
   }
-  applyWindowsAcl(secretsDir);
+  applyWindowsAcl(secretsDir, { recursive: true });
   return { key, publicKey: readFileSync(`${key}.pub`, 'utf8').trim(), created: true };
 }
 
@@ -358,23 +425,33 @@ export function writeInboundSshKeys(opened, mmcasHome, role, options = {}) {
   const secretsDir = options.secretsDir || path.join(secretsRoot, role);
   const result = { masterPub: '', remotePubkeys: '', remotePubKey: '' };
   const payload = opened?.payload || {};
+  const hasInvite = Boolean(opened && opened.role);
+  // Only a signature-verified bundle (or a manually supplied key with no
+  // bundle at all) may inject inbound SSH trust. --allow-unsigned-invite is
+  // an explicit escape hatch for *installing* from an old bundle; its public
+  // keys are still untrusted and must never reach master.pub/remote-pubkeys.
+  const trustAllowed = opened?.verified === true || !hasInvite;
+  if (hasInvite && !trustAllowed) {
+    console.warn('[mmcas] 警告: 邀请包未通过签名校验，已跳过入站 SSH 公钥导入（不会修改 master.pub/remote-pubkeys.json）');
+  }
 
   const map = {};
   try {
     const existing = JSON.parse(readFileSync(path.join(secretsRoot, 'remote-pubkeys.json'), 'utf8'));
     for (const [key, value] of Object.entries(existing || {})) {
-      if (typeof value === 'string' && value.trim()) map[key] = value.trim();
+      if (typeof value === 'string' && isValidOpenSshPublicKey(value)) map[key] = value.trim();
     }
   } catch {}
-  if (payload.remotePubkeys && typeof payload.remotePubkeys === 'object' && !Array.isArray(payload.remotePubkeys)) {
+  if (trustAllowed && payload.remotePubkeys && typeof payload.remotePubkeys === 'object' && !Array.isArray(payload.remotePubkeys)) {
     for (const [key, value] of Object.entries(payload.remotePubkeys)) {
-      if (typeof value === 'string' && value.trim()) map[key] = value.trim();
+      if (typeof value === 'string' && isValidOpenSshPublicKey(value)) map[key] = value.trim();
     }
   }
 
   const remoteKey = path.join(secretsDir, 'remote-key');
   let remotePub = '';
   try { remotePub = readFileSync(`${remoteKey}.pub`, 'utf8').trim(); } catch {}
+  if (remotePub && !isValidOpenSshPublicKey(remotePub)) remotePub = '';
   if (!remotePub && existsSync(remoteKey)) {
     const sshKeygen = sshKeygenExecutable(base);
     const derived = spawnSync(sshKeygen, ['-y', '-f', remoteKey], {
@@ -383,7 +460,7 @@ export function writeInboundSshKeys(opened, mmcasHome, role, options = {}) {
     if (derived.status === 0) remotePub = String(derived.stdout || '').trim();
     else console.warn('[mmcas] 警告: 无法从 remote-key 推导公钥，入站 SSH 公钥可能不完整');
   }
-  if (remotePub) {
+  if (trustAllowed && remotePub && isValidOpenSshPublicKey(remotePub)) {
     map[role] = remotePub;
     const pubFile = `${remoteKey}.pub`;
     if (!existsSync(pubFile)) writeFileSync(pubFile, remotePub + '\n', { mode: 0o600 });
@@ -396,14 +473,23 @@ export function writeInboundSshKeys(opened, mmcasHome, role, options = {}) {
     writeFileSync(mapFile, JSON.stringify(map, null, 2) + '\n', { mode: 0o600 });
     result.remotePubkeys = mapFile;
   }
-  const masterPub = typeof payload.masterPub === 'string' ? payload.masterPub.trim() : '';
-  if (masterPub) {
+  const masterPub = trustAllowed && typeof payload.masterPub === 'string' ? payload.masterPub.trim() : '';
+  if (masterPub && isValidOpenSshPublicKey(masterPub)) {
     const masterFile = path.join(secretsRoot, 'master.pub');
     writeFileSync(masterFile, masterPub + '\n', { mode: 0o600 });
     result.masterPub = masterFile;
+  } else if (masterPub) {
+    console.warn('[mmcas] 警告: 邀请包 masterPub 不是单个合法 OpenSSH 公钥，已忽略');
   }
-  applyWindowsAcl(secretsRoot);
+  applyWindowsAcl(secretsRoot, { recursive: true });
   return result;
+}
+
+/** Reject options/multiple lines in public-key fields; allow one ssh-* key + comment. */
+export function isValidOpenSshPublicKey(value) {
+  const text = String(value || '').trim();
+  if (!text || /[\r\n]/.test(text)) return false;
+  return /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{32,}(?:\s+[^\r\n]*)?$/.test(text);
 }
 
 export function copyTrialWorkspace(src, dest) {
@@ -444,7 +530,7 @@ export function writeA2AToken(mmcasHome, role, workspace) {
     try {
       const data = JSON.parse(readFileSync(membersFile, 'utf8'));
       if (data && Array.isArray(data.members)) {
-        const target = data.members.find((member) => member && member.role === role);
+        const target = data.members.find((member) => member && member.device === localDeviceId());
         if (target) {
           target.a2aTokenHash = createHash('sha256').update(token).digest('hex');
           writeFileSync(membersFile, JSON.stringify(data, null, 2) + '\n');
@@ -499,18 +585,6 @@ function writeLaunchers(base, mode, role) {
     const text = readFileSync(trialFile, 'utf8').replace('set "MMCAS_ROLE=modeler"', `set "MMCAS_ROLE=${role}"`);
     writeFileSync(trialFile, text);
   }
-}
-
-export function isSshRemote(repo) {
-  return /^(?:git@|ssh:\/\/)/i.test(String(repo || ''));
-}
-
-export function buildSshCommand(repo, keyPath) {
-  const key = String(keyPath || '').replace(/\\/g, '/');
-  const base = `ssh -i "${key}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new`;
-  return /github\.com/i.test(String(repo || ''))
-    ? `${base} -p 443 -o HostKeyAlias=github.com`
-    : base;
 }
 
 function gitExecutable(base) {
@@ -622,9 +696,12 @@ export async function applyPlan(plan, args, options = {}) {
     writeText(path.join(profileDir, 'cordis.patch.yml'), patch);
     runPnpmInstall(profileDir, env);
   } else {
+    if (!String(plan.repo || '').trim()) {
+      throw new Error('安装计划缺少工作区 Git URL；请重新运行 MMCAS-Install.bat 并填写工作区仓库（relay-only 填 relay bare 仓地址）');
+    }
     const secretsDir = path.resolve(plan.secretsDir || path.join(mmcasHome, 'secrets', role));
     mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
-    applyWindowsAcl(secretsDir);
+    applyWindowsAcl(secretsDir, { recursive: true });
     created.secrets = true;
 
     if (options.invite) {
@@ -635,7 +712,13 @@ export async function applyPlan(plan, args, options = {}) {
     }
     // Always materialize inbound SSH trust files, including when only a
     // pre-existing remote-key is present (resume/idempotent apply).
-    created.inboundSsh = writeInboundSshKeys(options.invite || { payload: {} }, mmcasHome, role, { base, secretsDir });
+    created.inboundSsh = writeInboundSshKeys(options.invite || { payload: {} }, mmcasHome, role, {
+      base, secretsDir, allowUnsigned: args.allowUnsignedInvite === true,
+    });
+    // The manual --tailscale-authkey path must land in the runtime secret
+    // store, because setup-apply.ps1 reads secrets/<role>/authkey.txt during
+    // the elevated stage (when the original CLI arguments are gone).
+    writeTailscaleAuthKey(args, plan, mmcasHome, role);
 
     let apiKey = args.apiKey || '';
     if (!apiKey && args.apiKeyFile && existsSync(args.apiKeyFile)) apiKey = readFileSync(args.apiKeyFile, 'utf8').trim();
@@ -671,12 +754,25 @@ export async function applyPlan(plan, args, options = {}) {
 
     const workspace = path.join(base, 'workspace');
     const deployKey = path.join(secretsDir, 'id_ed25519');
+    const checkedRepo = plan.repo ? validateGitUrl(plan.repo) : { ok: true, url: '' };
+    if (!checkedRepo.ok) throw new Error(`工作区 Git URL 非法：${checkedRepo.error}`);
     const sshCommand = isSshRemote(plan.repo) && existsSync(deployKey) ? buildSshCommand(plan.repo, deployKey) : '';
     const gitEnv = sshCommand ? { ...env, GIT_SSH_COMMAND: sshCommand } : env;
     const git = gitExecutable(base);
     if (plan.repo && !existsSync(path.join(workspace, '.git'))) {
-      const clone = spawnSync(git, ['clone', plan.repo, workspace], { encoding: 'utf8', windowsHide: true, timeout: 300000, env: gitEnv });
+      const workspaceExisted = existsSync(workspace);
+      let existingEntries = [];
+      if (workspaceExisted) {
+        try { existingEntries = readdirSync(workspace); } catch {}
+        if (existingEntries.length) {
+          throw new Error(`工作区目录 ${workspace} 已存在但不是 git 克隆；请先移走或删除该目录，再重新运行安装`);
+        }
+      }
+      const clone = spawnSync(git, ['clone', '--', plan.repo, workspace], { encoding: 'utf8', windowsHide: true, timeout: 300000, env: gitEnv });
       if (clone.error || clone.status !== 0) {
+        if (!workspaceExisted) {
+          try { rmSync(workspace, { recursive: true, force: true }); } catch {}
+        }
         throw new Error(`工作区克隆失败：${clone.error?.message || clone.stderr || clone.stdout || `exit ${clone.status}`}`);
       }
       created.workspace = true;
@@ -717,12 +813,14 @@ export async function applyPlan(plan, args, options = {}) {
       '--base', base,
       '--dsh-home', dshHome,
       '--secrets-dir', secretsDir,
+      '--transport', plan.transport || 'github-only',
+      '--a2a-enabled', plan.steps?.a2a?.enabled === true ? 'true' : 'false',
       ...(plan.repo ? ['--repo', plan.repo] : []),
     ], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 300000,
-      env: { ...env, MMCAS_HOME: mmcasHome, MMCAS_MULTI_PRESET: '1' },
+      env: { ...env, MMCAS_HOME: mmcasHome, MMCAS_A2A_PORT: String(plan.a2aPort || 19400), MMCAS_MULTI_PRESET: '1' },
     });
     if (writeConfig.error || writeConfig.status !== 0) {
       throw new Error(`write-config 失败：${writeConfig.error?.message || writeConfig.stderr || writeConfig.stdout || `exit ${writeConfig.status}`}`);
@@ -800,8 +898,11 @@ function usage() {
     '选项:',
     '  --transport github-only|tailscale-hybrid|relay-hybrid|relay-only',
     '  --repo <url>  --invite <file>  --invite-code <code>  --invite-code-file <file>',
-    '  --api-key-file <file>  --tailscale-authkey <file>  --generate-deploy-key',
+    '  --invite-signer <公钥.pem>  部署者签名公钥（默认要求已签名邀请包）',
+    '  --allow-unsigned-invite     显式允许旧版未签名邀请包（不推荐）',
+    '  --api-key-file <file>  --skip-api-key  --tailscale-authkey <file>  --generate-deploy-key',
     '  --trial-workspace <dir>  --non-interactive  --plan-only  --apply  --json  --yes',
+    '  双击运行时会交互询问 team/solo、邀请包/邀请码或工作区 Git URL、角色、传输方案与 API key。',
   ].join('\n');
 }
 
@@ -817,6 +918,31 @@ async function main() {
   if (args.help) {
     console.log(usage());
     process.exit(0);
+  }
+  if (!args.apply && !args.nonInteractive && !args.modeExplicit) {
+    const chosen = (await ask('安装模式 team（协作）或 solo（面板试用）[team]: ')).trim().toLowerCase();
+    if (chosen === 'solo') args.mode = 'solo';
+    else if (chosen === 'team') args.mode = 'team';
+    else if (chosen) {
+      console.error('[mmcas] 安装模式只能是 team 或 solo');
+      process.exit(2);
+    }
+  }
+  // Double-click onboarding must be able to use the documented invite flow.
+  // Ask before role/transport so the bundle can supply role/repo/transport/API key.
+  if (args.mode === 'team' && !args.apply && !args.nonInteractive && !args.invite && !args.repo) {
+    const wantsInvite = (await ask('是否使用邀请包? [Y/n]: ')).trim().toLowerCase();
+    if (!['n', 'no', '否'].includes(wantsInvite)) {
+      const file = (await ask('邀请包路径（留空改为手动填写工作区 Git URL）: ')).trim();
+      if (file) args.invite = path.resolve(file);
+    }
+  }
+  if (args.invite && args.mode === 'team' && !args.inviteCode && !args.inviteCodeFile && !args.nonInteractive) {
+    args.inviteCode = (await askHidden('邀请码（输入不回显）: ')).trim();
+  }
+  if (args.invite && args.mode === 'team' && args.requireSignedInvite !== false && !args.inviteSigner && !args.nonInteractive) {
+    const signerFile = (await ask('部署者签名公钥（PEM 路径，留空则拒绝未签名邀请包）: ')).trim();
+    if (signerFile) args.inviteSigner = path.resolve(signerFile);
   }
   // Read the invite before transport/API-key validation: the bundle is the
   // default onboarding path and carries role/repo/transport/API key metadata.
@@ -928,7 +1054,10 @@ async function main() {
     // so the elevated --apply pass never needs the invite code on its command line.
     if (plan.mode === 'team') {
       if (invite) writeInviteSecrets(invite, plan.secretsDir, { overwrite: false });
-      writeInboundSshKeys(invite || { payload: {} }, args.mmcasHome, plan.role, { base: args.base, secretsDir: plan.secretsDir });
+      writeInboundSshKeys(invite || { payload: {} }, args.mmcasHome, plan.role, {
+        base: args.base, secretsDir: plan.secretsDir, allowUnsigned: args.allowUnsignedInvite === true,
+      });
+      writeTailscaleAuthKey(args, plan, args.mmcasHome, plan.role);
       if (args.apiKey) writeSecretIfChanged(args.mmcasHome, plan.role, 'providerKey', String(args.apiKey).trim() + '\n');
     }
     if (args.json) {

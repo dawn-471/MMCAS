@@ -231,7 +231,7 @@ if (cmd === 'list') {
   }
   console.log('providers.yaml 中的 API 来源:');
   for (const p of providers) {
-    const keyShown = p.api_key ? `key=${p.api_key.slice(0, 6)}...` : 'key=未填';
+    const keyShown = p.api_key && !isPlaceholderKey(p.api_key) ? 'key=已配置' : 'key=未填';
     console.log(`  ${p.id}  ${p.name}  ${p.base_url}  ${keyShown}  models=[${(p.models || []).join(', ')}]`);
   }
   process.exit(0);

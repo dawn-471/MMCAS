@@ -5,11 +5,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, preflight, readInvite, writeInviteSecrets, writeInboundSshKeys, generateDeployKey, copyTrialWorkspace, writeTrialTeamJson } from './wizard.mjs';
-import { createKeyBundle, writeKeyBundle } from '../team/keybundle.mjs';
+import { createKeyBundle, writeKeyBundle, generateInviteSigningKey } from '../team/keybundle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, 'wizard.mjs');
 const ROOT = mkdtempSync(path.join(tmpdir(), 'mmcas-wizard-'));
+const SIGNING = generateInviteSigningKey(path.join(ROOT, 'invite-signing'));
+if (!SIGNING.ok) throw new Error(SIGNING.error);
+const SIGNING_KEY = readFileSync(SIGNING.privateFile, 'utf8');
+const SIGNER_PUB = SIGNING.publicFile;
 let pass = 0;
 let fail = 0;
 
@@ -23,10 +27,11 @@ function check(name, condition, extra) {
   }
 }
 
-function run(args, env = {}) {
+function run(args, env = {}, input = undefined) {
   return spawnSync(process.execPath, [CLI, ...args], {
     encoding: 'utf8',
     env: { ...process.env, ...env },
+    input,
     timeout: 30000,
   });
 }
@@ -141,10 +146,13 @@ console.log('\n[WZ6] 角色/模式/传输选择');
   check('WZ6 team 缺 transport exit2', teamMissing.status === 2, String(teamMissing.status));
   const relayMissing = run(['--mode', 'team', '--transport', 'relay-hybrid', ...baseArgs], env);
   check('WZ6 relay-hybrid 缺 URL exit2', relayMissing.status === 2, String(relayMissing.status));
-  const relayOk = run(['--mode', 'team', '--transport', 'relay-hybrid', '--relay-url', 'ssh://relay.local', ...baseArgs], env);
-  check('WZ6 relay-hybrid 带 URL 通过', relayOk.status === 0, (relayOk.stderr || relayOk.stdout || '').slice(0, 160));
+  const relayOk = run(['--mode', 'team', '--transport', 'relay-hybrid', '--relay-url', 'ssh://relay.local', '--repo', 'git@example.com:team/ws.git', ...baseArgs], env);
+  check('WZ6 relay-hybrid 带 URL/repo 通过', relayOk.status === 0, (relayOk.stderr || relayOk.stdout || '').slice(0, 160));
   const github = run(['--mode', 'team', '--transport', 'github-only', '--repo', 'git@example.com:team/ws.git', ...baseArgs], env);
   check('WZ6 github-only 通过', github.status === 0, (github.stderr || github.stdout || '').slice(0, 160));
+  const noRepo = run(['--mode', 'team', '--transport', 'github-only', ...baseArgs], env);
+  check('WZ6 team 缺 repo exit2', noRepo.status === 2, String(noRepo.status));
+  check('WZ6 team 缺 repo 提示', /工作区|repo|Git URL/i.test((noRepo.stderr || '') + (noRepo.stdout || '')), (noRepo.stderr || noRepo.stdout || '').slice(0, 160));
 }
 
 console.log('\n[WZ7] 邀请包导入');
@@ -157,10 +165,10 @@ console.log('\n[WZ7] 邀请包导入');
     remoteKey: 'test-remote',
     a2aToken: 'test-a2a-token',
   };
-  const created = createKeyBundle({ role: 'coder', payload, code: 'invite-code-123', repo: 'git@example.com:team/ws.git', tailscale: true, transportProfile: 'tailscale-hybrid' });
+  const created = createKeyBundle({ role: 'coder', payload, code: 'invite-code-123', repo: 'git@example.com:team/ws.git', tailscale: true, transportProfile: 'tailscale-hybrid', signingKey: SIGNING_KEY });
   const bundleFile = path.join(ROOT, 'invite.json');
   writeKeyBundle(bundleFile, created.bundle);
-  const opened = readInvite({ invite: bundleFile, inviteCode: 'invite-code-123', role: 'coder' });
+  const opened = readInvite({ invite: bundleFile, inviteCode: 'invite-code-123', role: 'coder', inviteSigner: SIGNER_PUB });
   check('WZ7 解密成功', opened.ok !== false && opened.role === 'coder', JSON.stringify(opened.meta));
   check('WZ7 meta.repo', opened.meta.repo === 'git@example.com:team/ws.git', opened.meta.repo);
   const files = writeInviteSecrets(opened, secrets);
@@ -168,16 +176,16 @@ console.log('\n[WZ7] 邀请包导入');
   check('WZ7 apikey.txt 落盘', existsSync(path.join(secrets, 'apikey.txt')));
   check('WZ7 写入内容正确', readFileSync(path.join(secrets, 'id_ed25519'), 'utf8').includes('test-deploy'));
   let wrong = null;
-  try { readInvite({ invite: bundleFile, inviteCode: 'wrong-code', role: 'coder' }); } catch (error) { wrong = error; }
+  try { readInvite({ invite: bundleFile, inviteCode: 'wrong-code', role: 'coder', inviteSigner: SIGNER_PUB }); } catch (error) { wrong = error; }
   check('WZ7 错码拒绝', wrong !== null && !String(wrong.message).includes('wrong-code'), wrong && wrong.message);
-  const expired = createKeyBundle({ role: 'coder', payload, code: 'expired-code', ttlHours: 1, now: Date.now() - 48 * 3600 * 1000 });
+  const expired = createKeyBundle({ role: 'coder', payload, code: 'expired-code', ttlHours: 1, now: Date.now() - 48 * 3600 * 1000, signingKey: SIGNING_KEY });
   const expiredFile = path.join(ROOT, 'invite-expired.json');
   writeKeyBundle(expiredFile, expired.bundle);
   let expiredError = null;
-  try { readInvite({ invite: expiredFile, inviteCode: 'expired-code', role: 'coder' }); } catch (error) { expiredError = error; }
+  try { readInvite({ invite: expiredFile, inviteCode: 'expired-code', role: 'coder', inviteSigner: SIGNER_PUB }); } catch (error) { expiredError = error; }
   check('WZ7 过期拒绝', expiredError !== null && /过期/.test(expiredError.message), expiredError && expiredError.message);
   let roleMismatch = null;
-  try { readInvite({ invite: bundleFile, inviteCode: 'invite-code-123', role: 'writer' }); } catch (error) { roleMismatch = error; }
+  try { readInvite({ invite: bundleFile, inviteCode: 'invite-code-123', role: 'writer', inviteSigner: SIGNER_PUB }); } catch (error) { roleMismatch = error; }
   check('WZ7 角色不一致拒绝', roleMismatch !== null, roleMismatch && roleMismatch.message);
 }
 
@@ -226,6 +234,7 @@ console.log('\n[WZ10] 仅邀请包的非交互安装');
     code: 'invite-only-code',
     repo,
     transportProfile: 'github-only',
+    signingKey: SIGNING_KEY,
   });
   const bundleFile = path.join(ROOT, 'invite-only.json');
   writeKeyBundle(bundleFile, created.bundle);
@@ -234,7 +243,7 @@ console.log('\n[WZ10] 仅邀请包的非交互安装');
   mkdirSync(path.join(base, 'config'), { recursive: true });
   writeFileSync(path.join(base, 'VERSION'), '2.0.0\n');
   const cli = run(['--base', base, '--mmcas-home', home, '--dsh-home', path.join(ROOT, 'dsh'),
-    '--mode', 'team', '--invite', bundleFile, '--invite-code', 'invite-only-code',
+    '--mode', 'team', '--invite', bundleFile, '--invite-code', 'invite-only-code', '--invite-signer', SIGNER_PUB,
     '--non-interactive', '--plan-only', '--json'], env);
   let json = null;
   try { json = JSON.parse(cli.stdout); } catch {}
@@ -289,6 +298,31 @@ console.log('\n[WZ12] apply 复用计划中的自定义 home');
   const parsed = parseArgs(['--apply', '--base', ROOT]);
   check('WZ12 默认 home 非自定义', parsed.mmcasHome !== path.resolve(planHome), parsed.mmcasHome);
   check('WZ12 显式标记', parsed.mmcasHomeExplicit === false && parsed.dshHomeExplicit === false);
+}
+
+console.log('\n[WZ13] 未签名邀请包不导入入站公钥');
+{
+  // --allow-unsigned-invite permits installing from an old bundle, but its
+  // masterPub/remotePubkeys are attacker-modifiable and must not be trusted.
+  const home = path.join(ROOT, 'unsigned-home');
+  const unsigned = {
+    role: 'coder',
+    verified: false,
+    payload: {
+      masterPub: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEVILMASTER mmcas-evil',
+      remotePubkeys: { modeler: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEVILMODELER mmcas-evil' },
+    },
+  };
+  const written = writeInboundSshKeys(unsigned, home, 'coder', { allowUnsigned: true });
+  check('WZ13 未签名不写 master.pub', !existsSync(path.join(home, 'secrets', 'master.pub')), written.masterPub);
+  const mapFile = path.join(home, 'secrets', 'remote-pubkeys.json');
+  const map = existsSync(mapFile) ? JSON.parse(readFileSync(mapFile, 'utf8')) : {};
+  check('WZ13 未签名不导入 remotePubkeys', !map.modeler, JSON.stringify(map));
+  check('WZ13 签名校验通过才导入', (() => {
+    const okHome = path.join(ROOT, 'signed-home');
+    writeInboundSshKeys({ role: 'coder', verified: true, payload: unsigned.payload }, okHome, 'coder', {});
+    return existsSync(path.join(okHome, 'secrets', 'master.pub'));
+  })());
 }
 
 rmSync(ROOT, { recursive: true, force: true });

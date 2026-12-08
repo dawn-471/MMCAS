@@ -13,6 +13,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findEntryRange, repairBrokenLinks } from '../profile-patch.mjs';
 import { validateTransport } from '../team/transport.mjs';
+import { validateGitUrl } from '../team/git-url.mjs';
+import { applyWindowsAcl } from '../secrets/store.mjs';
+import { isGitHubRemote } from './ssh-command.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -69,6 +72,30 @@ function dshCliVersion(platform, env) {
   return version ? { found: true, version: version[1], path: text.split(/\r?\n/).find((line) => /dsh/i.test(line)) || '' } : { found: false, detail: text };
 }
 
+const ACL_ALLOWED_SIDS = new Set(['S-1-5-18', 'S-1-5-32-544']);
+function inspectAcl(dir, env) {
+  if (process.platform !== 'win32') return { ok: false, skipped: true, error: 'not Windows' };
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    `$p='${String(dir).replace(/'/g, "''")}'`,
+    '$a=Get-Acl -LiteralPath $p',
+    '$ids=@($a.Access | ForEach-Object { try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { "UNRESOLVED" } })',
+    '$u=([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value',
+    '@{user=$u; ids=$ids; inherited=@($a.Access | Where-Object { $_.IsInherited }).Count} | ConvertTo-Json -Compress',
+  ].join('; ');
+  const result = run('powershell.exe', ['-NoProfile', '-Command', script], { env });
+  if (result.error || result.status !== 0) {
+    return { ok: false, skipped: false, error: result.error?.message || String(result.stderr || result.stdout || `exit ${result.status}`).trim() };
+  }
+  try {
+    const parsed = JSON.parse(String(result.stdout || '').trim());
+    const ids = Array.isArray(parsed.ids) ? parsed.ids.map(String) : (parsed.ids ? [String(parsed.ids)] : []);
+    return { ok: true, user: String(parsed.user || ''), ids, inherited: Number(parsed.inherited) || 0 };
+  } catch (error) {
+    return { ok: false, skipped: false, error: String(error.message || error) };
+  }
+}
+
 function desktopCandidates(env) {
   const local = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   return [
@@ -95,6 +122,44 @@ function probePort(port, host = '127.0.0.1') {
     server.once('listening', () => server.close(() => resolve({ free: true })));
     server.listen(port, host);
   });
+}
+
+function tailscaleBinary(env) {
+  if (env.MMCAS_TAILSCALE_BIN) return env.MMCAS_TAILSCALE_BIN;
+  const standard = 'C:\\Program Files\\Tailscale\\tailscale.exe';
+  return existsSync(standard) ? standard : 'tailscale';
+}
+
+function tailscaleOnline(env) {
+  const result = run(tailscaleBinary(env), ['ip', '-4'], { env, timeout: 6000 });
+  const text = String(result.stdout || '').trim();
+  return {
+    ok: !result.error && result.status === 0 && /^(?:\d{1,3}\.){3}\d{1,3}$/m.test(text),
+    detail: result.error?.message || text || result.stderr || `exit ${result.status}`,
+  };
+}
+
+function sshdRunning(platform, env) {
+  if (platform !== 'win32') return { ok: false, detail: 'not checked on this platform' };
+  const result = run('powershell.exe', [
+    '-NoProfile', '-Command',
+    "$s = Get-Service sshd -ErrorAction SilentlyContinue; if ($s) { $s.Status } else { 'MISSING' }",
+  ], { env, timeout: 8000 });
+  const text = String(result.stdout || '').trim();
+  return { ok: !result.error && result.status === 0 && /^running$/i.test(text), detail: text || result.stderr || 'MISSING' };
+}
+
+function relayProbe(url, env) {
+  if (!url) return { ok: false, detail: 'relay URL 未配置' };
+  // team.json is writable by every workspace member; validate before handing
+  // the value to git (git would parse a leading "-" as an option).
+  const checked = validateGitUrl(url);
+  if (!checked.ok) return { ok: false, detail: checked.error };
+  const result = run('git', ['ls-remote', '--', url], { env, timeout: 15000 });
+  return {
+    ok: !result.error && result.status === 0,
+    detail: result.error?.message || result.stderr || result.stdout || `exit ${result.status}`,
+  };
 }
 
 function packageDir(root) {
@@ -278,13 +343,19 @@ export async function runChecks(options = {}) {
     if (secretsPresent) ok('secrets-dir', secretsDir);
     else warn('secrets-dir', `runtime secrets directory is missing or empty: ${secretsDir || secretsBase}`, '运行 MMCAS-Install.bat 重新执行向导并导入邀请包/写入 API key');
     if (platform === 'win32' && secretsPresent) {
-      const acl = run('icacls', [secretsDir], { env });
-      const output = `${acl.stdout || ''}${acl.stderr || ''}`;
-      const hasInherited = /\(I\)/.test(output);
-      const user = String(env.USERNAME || '').trim();
-      const hasUser = user ? new RegExp(user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(output) : true;
-      if (!acl.error && acl.status === 0 && !hasInherited && hasUser) ok('secrets-acl', 'current user + SYSTEM only');
-      else fail('secrets-acl', 'secrets ACL still has inherited/other entries', `icacls "${secretsDir}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" /grant:r "*S-1-5-18:(OI)(CI)F"`);
+      const acl = inspectAcl(secretsDir, env);
+      if (!acl.ok) {
+        fail('secrets-acl', `secrets ACL could not be read: ${acl.error || 'unknown'}`, `icacls "${secretsDir}" /reset /T /C 后重新运行安装/repair`);
+      } else {
+        const bad = acl.ids.filter((sid) => sid !== acl.user && !ACL_ALLOWED_SIDS.has(sid));
+        const hasSystem = acl.ids.includes('S-1-5-18');
+        const hasUser = acl.ids.includes(acl.user);
+        if (!bad.length && hasSystem && hasUser) {
+          ok('secrets-acl', acl.inherited ? 'current user + SYSTEM (inherited allowed SIDs only)' : 'current user + SYSTEM only');
+        } else {
+          fail('secrets-acl', `secrets ACL has non-whitelisted entries: ${[...new Set(bad)].join(', ') || 'missing SYSTEM/user'}`, `icacls "${secretsDir}" /reset /T /C 后重新运行安装/repair`);
+        }
+      }
     }
 
     const workspaceGit = path.join(root, 'workspace', '.git');
@@ -302,24 +373,31 @@ export async function runChecks(options = {}) {
     if (remoteUrl && /^(?:git@|ssh:\/\/)/i.test(remoteUrl)) {
       const keyFile = path.join(secretsDir || path.join(mmcasHome, 'secrets', role || 'coder'), 'id_ed25519');
       const sshLine = /sshCommand\s*=\s*(.+)/.exec(workspaceConfig);
+      const sshCommand = sshLine ? sshLine[1].trim() : '';
       const normalizedKey = keyFile.replace(/\\/g, '/');
+      const uses443 = /(?:^|\s)-p\s+443(?:\s|$)/.test(sshCommand);
+      const routesToSshGithub = /(?:^|\s)-o\s+HostName=ssh\.github\.com(?:\s|$)/i.test(sshCommand);
       if (!existsSync(keyFile)) {
         warn('workspace-ssh-command', `SSH workspace has no runtime deploy key at ${keyFile}`, '导入邀请包或运行 MMCAS-Install.bat --generate-deploy-key');
-      } else if (!sshLine || !sshLine[1].replace(/\\/g, '/').includes(normalizedKey)) {
+      } else if (!sshLine || !sshCommand.replace(/\\/g, '/').includes(normalizedKey)) {
         fail('workspace-ssh-command', 'workspace core.sshCommand does not point at the runtime deploy key', '运行 mmcas repair 或 MMCAS-Install.bat 重新写入 core.sshCommand');
+      } else if (isGitHubRemote(remoteUrl) && uses443 && !routesToSshGithub) {
+        fail('workspace-ssh-command', 'core.sshCommand sends github.com to HTTPS port 443; GitHub SSH-over-443 requires HostName=ssh.github.com', '运行 mmcas repair 或 MMCAS-Install.bat 重新写入 core.sshCommand（或去掉 -p 443 走 22）');
       } else {
-        ok('workspace-ssh-command', 'core.sshCommand points at the runtime deploy key');
+        ok('workspace-ssh-command', `core.sshCommand points at the runtime deploy key${isGitHubRemote(remoteUrl) ? ' and routes GitHub SSH correctly' : ''}`);
       }
     }
 
     const teamCandidates = [path.join(root, 'workspace', 'team.json'), path.join(root, 'team.json')];
     const teamFile = teamCandidates.find((file) => existsSync(file)) || '';
     const team = teamFile ? readJson(teamFile) : null;
+    let transportValidation = null;
     if (!team) {
       fail('transport', `team.json not found (${teamCandidates.join(' or ')})`, '运行 MMCAS-Install.bat 重新执行向导生成 team.json');
     } else {
       try {
         const validation = validateTransport(team, { strict: true });
+        transportValidation = validation;
         if (validation.ok) {
           ok('transport', `profile ${validation.transport.profile}`);
         } else {
@@ -328,6 +406,29 @@ export async function runChecks(options = {}) {
         }
       } catch (error) {
         fail('transport', `transport validation error: ${error.message || error}`, '运行 MMCAS-Install.bat 重新选择传输方案');
+      }
+    }
+
+    // Manual doctor (probe !== false) must verify the services the selected
+    // transport actually needs. Wizard apply keeps probe=false so a freshly
+    // installed service can settle before the user runs MMCAS-doctor.bat.
+    if (team && transportValidation && options.probe !== false) {
+      const preset = transportValidation.preset;
+      if (preset?.requires?.tailscale) {
+        const status = tailscaleOnline(env);
+        if (status.ok) ok('transport-tailscale', 'Tailscale online');
+        else fail('transport-tailscale', `Transport ${transportValidation.transport.profile} requires Tailscale online: ${status.detail}`, '运行 tailscale up（或重新安装并导入有效 auth key）');
+      }
+      if (plan.steps?.ssh?.enabled === true) {
+        const sshd = sshdRunning(platform, env);
+        if (sshd.ok) ok('transport-sshd', 'sshd is running');
+        else fail('transport-sshd', `SSH transport requires the sshd service: ${sshd.detail}`, '运行 MMCAS-Install.bat 的提权阶段，或手动启动 sshd');
+      }
+      if (preset?.requires?.relay) {
+        const relayUrl = transportValidation.transport?.relay?.url || transportValidation.transport?.relay?.host || '';
+        const probe = relayProbe(relayUrl, env);
+        if (probe.ok) ok('transport-relay', `relay reachable (${relayUrl})`);
+        else fail('transport-relay', `relay is not reachable: ${probe.detail}`, '检查 relay 宿主/Tailscale/SSH key 与 team.transport.relay');
       }
     }
 
@@ -352,7 +453,7 @@ export async function runChecks(options = {}) {
 
   // ---- A2A, workspace, credentials ----
   if (mode !== 'solo') {
-    const a2aPort = Number(env.MMCAS_A2A_PORT || 19400);
+    const a2aPort = Number(env.MMCAS_A2A_PORT || plan.a2aPort || 19400);
     if (options.probe !== false) {
       const portState = await probePort(a2aPort);
       if (portState.free) ok('a2a-port', `127.0.0.1:${a2aPort} is free`);
@@ -431,7 +532,15 @@ export function applySafeFixes(options = {}) {
 
   ensureDir(path.join(mmcasHome, 'logs'));
   if (mode !== 'solo') {
-    if (role) ensureDir(path.join(mmcasHome, 'secrets', role));
+    if (role) {
+      const roleSecrets = path.join(mmcasHome, 'secrets', role);
+      const existed = existsSync(roleSecrets);
+      ensureDir(roleSecrets);
+      if (process.platform === 'win32' && existsSync(roleSecrets)) {
+        const acl = applyWindowsAcl(roleSecrets, { recursive: true });
+        if (acl.ok && !existed) fixes.push({ action: 'tighten-secrets-acl', target: roleSecrets });
+      }
+    }
     ensureDir(path.join(mmcasHome, 'experts'));
   }
 

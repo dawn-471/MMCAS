@@ -1,6 +1,15 @@
 # MMCAS enable-ssh.ps1（由 setup.bat 以管理员权限调用；全部幂等）
 # OpenSSH 安装：优先系统内置组件（秒级检测），否则用包内离线版（Win32-OpenSSH zip，不依赖 Windows Update）
+param([string]$MmcasHome = '')
 $ErrorActionPreference = 'Continue'
+
+function Test-MmcasPublicKey([string]$Text) {
+  if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+  if ($Text -match '[\r\n]') { return $false }
+  return $Text -match '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{32,}(\s+[^\r\n]*)?$'
+}
+$mmcasHome = if ($MmcasHome) { $MmcasHome } elseif ($env:MMCAS_HOME) { $env:MMCAS_HOME } else { Join-Path $env:LOCALAPPDATA 'mmcas' }
+$secretsRoot = Join-Path $mmcasHome 'secrets'
 # 0. sshd 服务存在性
 $svc = Get-Service sshd -ErrorAction SilentlyContinue
 if (-not $svc) {
@@ -22,16 +31,30 @@ if (-not $svc) {
 # 1. 固定 sshd_config（含 Match Group administrators -> administrators_authorized_keys）
 New-Item -ItemType Directory -Force "$env:ProgramData\ssh" | Out-Null
 Copy-Item -Force "$PSScriptRoot\sshd_config.template" "$env:ProgramData\ssh\sshd_config"
+# The bundled and Windows-built-in OpenSSH installations keep sftp-server.exe
+# in different directories; point the template at whichever one exists.
+$configPath = "$env:ProgramData\ssh\sshd_config"
+$bundledSftp = "$env:ProgramFiles\OpenSSH-Win64\sftp-server.exe"
+$builtinSftp = "$env:Windir\System32\OpenSSH\sftp-server.exe"
+if (-not (Test-Path -LiteralPath $bundledSftp) -and (Test-Path -LiteralPath $builtinSftp)) {
+  $text = Get-Content -LiteralPath $configPath -Raw
+  $text = $text.Replace('C:\Program Files\OpenSSH-Win64\sftp-server.exe', $builtinSftp)
+  Set-Content -LiteralPath $configPath -Value $text -Encoding ASCII
+}
 # 2. Master 公钥幂等注入（v2.0：公钥放运行时 secrets，不随安装包）
 $masterCandidates = @(
-  "$env:LOCALAPPDATA\mmcas\secrets\master.pub",
-  "$env:LOCALAPPDATA\mmcas\master.pub",
-  "$PSScriptRoot\..\secrets\master.pub",
-  "$PSScriptRoot\..\..\pkg\secrets\master.pub"
+  (Join-Path $secretsRoot 'master.pub'),
+  (Join-Path $mmcasHome 'master.pub')
 )
 $kp = ''
 foreach ($candidate in $masterCandidates) {
   if (Test-Path $candidate) { $kp = (Get-Content -Raw $candidate).Trim(); break }
+}
+if ($kp) {
+  if (-not (Test-MmcasPublicKey $kp)) {
+    Write-Output '  WARN: master.pub 不是单个合法 OpenSSH 公钥，已忽略'
+    $kp = ''
+  }
 }
 if ($kp) {
   $authFile = "$env:ProgramData\ssh\administrators_authorized_keys"
@@ -46,10 +69,8 @@ if ($kp) {
 }
 # 2a. 每角色远程控制公钥（remote-pubkeys.json；公钥无敏感）
 $remoteCandidates = @(
-  "$env:LOCALAPPDATA\mmcas\secrets\remote-pubkeys.json",
-  "$env:LOCALAPPDATA\mmcas\remote-pubkeys.json",
-  "$PSScriptRoot\..\secrets\remote-pubkeys.json",
-  "$PSScriptRoot\..\..\pkg\secrets\remote-pubkeys.json"
+  (Join-Path $secretsRoot 'remote-pubkeys.json'),
+  (Join-Path $mmcasHome 'remote-pubkeys.json')
 )
 $rp = ''
 foreach ($candidate in $remoteCandidates) {
@@ -64,6 +85,10 @@ if ($rp) {
     foreach ($prop in $map.PSObject.Properties) {
       $pub = [string]$prop.Value
       if (-not $pub) { continue }
+      if (-not (Test-MmcasPublicKey $pub)) {
+        Write-Output "  WARN: remote-pubkeys.json 中 $($prop.Name) 不是单个合法 OpenSSH 公钥，已跳过"
+        continue
+      }
       $parts = $pub -split '\s+'
       if ($parts.Length -lt 2) { continue }
       $keyBody = $parts[0] + ' ' + $parts[1]

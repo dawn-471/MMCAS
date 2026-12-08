@@ -67,22 +67,36 @@ function run(command, args) {
  * Non-Windows platforms are a no-op (callers still get mode 0600 files).
  * Failure is reported, never thrown: setup continues and logs a warning.
  */
-export function applyWindowsAcl(dir) {
+export function applyWindowsAcl(dir, options = {}) {
   if (process.platform !== 'win32') return { ok: true, skipped: true, output: '' };
   const target = path.resolve(dir);
   if (!existsSync(target)) return { ok: false, skipped: false, error: `目录不存在: ${target}`, output: '' };
   const who = run('whoami', []);
   const user = String(who.stdout || '').trim() || process.env.USERNAME || os.userInfo().username;
   if (!user) return { ok: false, skipped: false, error: '无法识别当前用户', output: '' };
+  const recursive = options.recursive === true;
+  // /reset first: /grant:r only replaces the grants for the listed principals,
+  // so an explicit Everyone/Users ACE otherwise survives both tightening and
+  // the doctor's old "(I) + username" check. Reset children too, but only add
+  // inheritable grants to the directory: passing (OI)(CI) with /T would leave
+  // regular files with an empty DACL on Win32-OpenSSH/Windows.
+  const reset = run('icacls', [target, '/reset', ...(recursive ? ['/T', '/C'] : [])]);
+  if (reset.error || reset.status !== 0) {
+    return {
+      ok: false, skipped: false, user,
+      error: reset.error?.message || `${reset.stdout || ''}${reset.stderr || ''}`.trim() || `icacls reset exit ${reset.status}`,
+      output: `${reset.stdout || ''}${reset.stderr || ''}`.trim(),
+    };
+  }
   const result = run('icacls', [
     target,
     '/inheritance:r',
     '/grant:r', `${user}:(OI)(CI)F`,
     '/grant:r', '*S-1-5-18:(OI)(CI)F',
   ]);
-  const output = `${result.stdout || ''}${result.stderr || ''}`.trim();
+  const output = `${reset.stdout || ''}${result.stdout || ''}${result.stderr || ''}`.trim();
   if (result.error || result.status !== 0) {
-    return { ok: false, skipped: false, error: result.error?.message || output || `icacls exit ${result.status}`, output };
+    return { ok: false, skipped: false, user, error: result.error?.message || output || `icacls exit ${result.status}`, output };
   }
   return { ok: true, skipped: false, user, output };
 }
@@ -90,7 +104,7 @@ export function applyWindowsAcl(dir) {
 export function ensureRoleSecretsDir(mmcasHome, role) {
   const dir = roleSecretsDir(mmcasHome, role);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const acl = applyWindowsAcl(dir);
+  const acl = applyWindowsAcl(dir, { recursive: true });
   if (!acl.ok) console.warn(`[mmcas] 警告: 密钥目录 ACL 收紧失败（${dir}）: ${acl.error || ''}`);
   return dir;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -32,6 +32,15 @@ function run(args, env = {}) {
   });
 }
 
+function walk(dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) walk(file, out);
+    else if (entry.isFile()) out.push(file);
+  }
+  return out;
+}
+
 console.log('\n[PK1] public-only 构建');
 {
   const out = path.join(ROOT, 'out1');
@@ -45,6 +54,13 @@ console.log('\n[PK1] public-only 构建');
   check('PK1 含 setup.bat', existsSync(path.join(build, 'setup.bat')));
   check('PK1 含核心插件', existsSync(path.join(build, 'pkg', 'plugins', 'dsh-panel-mmcas', 'package.json')));
   check('PK2 含 wizard', existsSync(path.join(build, 'pkg', 'core', 'setup', 'wizard.mjs')));
+  check('PK2 含 ssh-command', existsSync(path.join(build, 'pkg', 'core', 'setup', 'ssh-command.mjs')));
+  check('PK2 含 git-url', existsSync(path.join(build, 'pkg', 'core', 'team', 'git-url.mjs')));
+  const artifacts = walk(build).filter((file) => {
+    const rel = path.relative(build, file).split(path.sep).join('/');
+    return /(^|\/)(?:test|tests|__tests__)(\/|$)/i.test(rel) || /(^|\/)(?:test|spec)(?:[.-][^/]*)?\.(?:mjs|js|cjs|mts|ts)$/i.test(rel);
+  });
+  check('PK2 不含测试文件', artifacts.length === 0, artifacts.slice(0, 5).join(', '));
   check('PK2 含 doctor-lib', existsSync(path.join(build, 'pkg', 'core', 'setup', 'doctor-lib.mjs')));
   check('PK2 含 secrets/store', existsSync(path.join(build, 'pkg', 'core', 'secrets', 'store.mjs')));
   check('PK2 含 setup-apply.ps1', existsSync(path.join(build, 'pkg', 'core', 'setup', 'setup-apply.ps1')));
@@ -60,6 +76,9 @@ console.log('\n[PK1] public-only 构建');
     check(`PK2 含 ${launcher}`, existsSync(path.join(build, launcher)));
   }
   check('PK2 VERSION', existsSync(path.join(build, 'VERSION')) && readFileSync(path.join(build, 'VERSION'), 'utf8').trim() === '2.0.0');
+  check('PK2 LICENSE', existsSync(path.join(build, 'LICENSE')));
+  check('PK2 README', existsSync(path.join(build, 'README.md')) && existsSync(path.join(build, 'README.en.md')));
+  check('PK2 docs', existsSync(path.join(build, 'docs', 'install.md')));
   check('PK2 不含 logs/workspace', !existsSync(path.join(build, 'logs')) && !existsSync(path.join(build, 'workspace')));
   const manifestFile = path.join(build, 'build-manifest.json');
   let manifest = null;

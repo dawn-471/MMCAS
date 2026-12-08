@@ -102,10 +102,13 @@ $teamSrc = Join-Path (Split-Path (Split-Path $DaemonSrc -Parent) -Parent) 'team\
 $teamDst = Join-Path $scratch 'team'
 New-Item -ItemType Directory -Path $teamDst -Force | Out-Null
 $teamTransportSrc = Join-Path (Split-Path (Split-Path $DaemonSrc -Parent) -Parent) 'team\transport.mjs'
+$teamGitUrlSrc = Join-Path (Split-Path (Split-Path $DaemonSrc -Parent) -Parent) 'team\git-url.mjs'
 if (Test-Path $teamSrc) {
     Copy-Item $teamSrc (Join-Path $teamDst 'relay.mjs') -Force
     if (Test-Path $teamTransportSrc) { Copy-Item $teamTransportSrc (Join-Path $teamDst 'transport.mjs') -Force }
     else { Write-Output "!! team/transport.mjs not found next to DaemonSrc: $teamTransportSrc"; exit 2 }
+    if (Test-Path $teamGitUrlSrc) { Copy-Item $teamGitUrlSrc (Join-Path $teamDst 'git-url.mjs') -Force }
+    else { Write-Output "!! team/git-url.mjs not found next to DaemonSrc: $teamGitUrlSrc"; exit 2 }
 } else {
     Write-Output "!! team/relay.mjs not found next to DaemonSrc: $teamSrc"
     exit 2

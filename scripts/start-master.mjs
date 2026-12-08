@@ -21,7 +21,12 @@ function poll() {
   if (!existsSync(LOG)) return false;
   const txt = readFileSync(LOG, 'utf8');
   const m = txt.match(/dsh web: (http:\/\/127\.0\.0\.1:3199\/\?token=\S+)/);
-  if (m) { openBrowser(m[1]); return true; }
+  if (m) {
+    // The log is local, but never feed an arbitrary token/URL to cmd.exe.
+    if (!/^http:\/\/127\.0\.0\.1:3199\/\?token=[A-Za-z0-9_-]+$/.test(m[1])) return false;
+    openBrowser(m[1]);
+    return true;
+  }
   if (/error|Error|EADDRINUSE/i.test(txt.slice(0, 4000))) {
     console.error('[mmcas] dsh 启动失败，查看 logs/dsh-master.log');
     return true; // 停止轮询

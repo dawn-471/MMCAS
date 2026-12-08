@@ -12,6 +12,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, write
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { verifyPublicPackage } from './verify-public-package.mjs';
+import { verifyVendor } from './verify-vendor.mjs';
 
 const ROOT = process.cwd();
 const args = process.argv.slice(2);
@@ -36,6 +37,32 @@ const version = (() => {
   try { return readFileSync(path.join(ROOT, 'VERSION'), 'utf8').trim() || '2.0.0'; } catch { return '2.0.0'; }
 })();
 
+const vendorCheck = verifyVendor(ROOT);
+if (!vendorCheck.ok) {
+  console.error('[pack] vendor 校验失败（拒绝把未审计的二进制打进发布包）：');
+  for (const item of vendorCheck.violations) console.error(`  - ${item.file}: ${item.message}`);
+  process.exit(1);
+}
+
+// Never leave a release build next to old role packages that still contain
+// pkg/secrets: an operator could zip/upload the whole build directory.
+const staleDirs = [];
+const staleArchives = [];
+try {
+  for (const entry of readdirSync(OUT, { withFileTypes: true })) {
+    if (entry.isDirectory() && entry.name !== 'MMCAS-universal') {
+      if (existsSync(path.join(OUT, entry.name, 'pkg', 'secrets'))) staleDirs.push(entry.name);
+    } else if (entry.isFile() && /^MMCAS-.*\.(?:zip|7z)$/i.test(entry.name) && entry.name !== `MMCAS-${version}-universal.zip`) {
+      staleArchives.push(entry.name);
+    }
+  }
+} catch {}
+if (staleDirs.length || staleArchives.length) {
+  console.error('[pack] 输出目录中存在旧角色构建（可能含凭据）：' + [...staleDirs, ...staleArchives].join(', '));
+  console.error('[pack] 请先删除这些旧构建目录/压缩包，或使用独立的 --out 目录；拒绝在凭据旁生成发布物。');
+  process.exit(1);
+}
+
 rmSync(BUILD, { recursive: true, force: true });
 mkdirSync(path.join(PKG, 'core'), { recursive: true });
 mkdirSync(path.join(BUILD, 'config'), { recursive: true });
@@ -53,8 +80,29 @@ function copy(rel, destRel = rel) {
   if (!existsSync(source)) return false;
   const target = path.join(PKG, destRel);
   mkdirSync(path.dirname(target), { recursive: true });
-  cpSync(source, target, { recursive: true });
+  cpSync(source, target, { recursive: true, filter: (entry) => !isTestArtifact(entry) && !isPrivateArtifact(entry) });
   return true;
+}
+
+// Tests are development-only; never ship them in the public package.
+function isTestArtifact(source) {
+  const name = path.basename(source);
+  if (name === 'test' || name === 'tests' || name === '__tests__') return true;
+  if (/^(?:test|spec)(?:[.-][^/]*)?\.(?:mjs|js|cjs|mts|ts)$/i.test(name)) return true;
+  return false;
+}
+
+// Runtime state, local credentials and deployment-specific files can appear in
+// the source tree (ignored by git) after a local install/debug run. The public
+// build only lists explicit source paths, but those paths are directories
+// (experts/audit/a2a), so filter private artifacts recursively as well.
+function isPrivateArtifact(source) {
+  const name = path.basename(source);
+  if (name === '.git' || name === 'node_modules' || name === 'logs' || name === 'workspace' || name === 'feedback' || name === '.hermes') return true;
+  // packages/core/secrets is source code, not a runtime credential directory.
+  if (name === 'secrets' && !/[\\/]packages[\\/]core[\\/]secrets$/i.test(source)) return true;
+  if (name === 'remote-keys' || name === 'master-key') return true;
+  return /^(?:\.env(?:\..*)?|id_(?:ed25519|rsa|ecdsa|dsa)(?:\.pub)?|authkey.*\.txt|apikey.*\.txt|provider\.key|providers\.yaml|remote-key(?:\.pub)?|a2a-tokens?\.(?:json|txt)|a2a-state\.json|devices\.json|experts-state\.json|guide\.json|reviewer\.json|memory-embed\.json|invite-code.*\.txt|mmcas-invite-.*\.json|invite-.*\.json|sync\.config\.json|codex-bridge\.json|install-plan\.json|workspace-repo\.txt|.*\.(?:pem|key|p12|pfx|bundle|log))$/i.test(name);
 }
 
 // core modules
@@ -62,7 +110,7 @@ const coreFiles = [
   'mmcas.mjs', 'sync/sync-daemon.mjs', 'write-config.mjs', 'write-role-presets.mjs', 'switch-role.mjs',
   'profile-patch.mjs', 'standard-preset-021.yml', 'register-workspace.mjs', 'switch-provider.mjs',
   'panel/panel.mjs', 'taskcard/taskcard.mjs', 'taskcard/stage.mjs',
-  'team/team.mjs', 'team/transport.mjs', 'team/members.mjs', 'team/invites.mjs', 'team/keybundle.mjs', 'team/relay.mjs',
+  'team/team.mjs', 'team/transport.mjs', 'team/members.mjs', 'team/invites.mjs', 'team/keybundle.mjs', 'team/relay.mjs', 'team/git-url.mjs',
   'assignments/assignments.mjs', 'outbox/outbox.mjs', 'ssh/remote-keys.mjs',
   'memory/memory-log.mjs', 'memory/memory-index.mjs', 'memory/memory-search.mjs', 'memory/memory-embed.mjs',
   'memory/memory-vec-sqlite.mjs', 'memory/memory-embed.example.json', 'memory/memory-archive.mjs',
@@ -75,7 +123,7 @@ const setupFiles = [
   'setup/setup.bat', 'setup/MMCAS-Install.bat', 'setup/MMCAS-Trial.bat', 'setup/MMCAS-doctor.bat',
   'setup/MMCAS-Agent.bat', 'setup/doctor.mjs', 'setup/env.bat',
   'setup/enable-a2a.ps1', 'setup/enable-ssh.ps1', 'setup/init-relay.ps1', 'setup/update-ssh-command.mjs',
-  'setup/sshd_config.template',
+  'setup/ssh-command.mjs', 'setup/sshd_config.template',
 ];
 for (const file of setupFiles) copy(`packages/core/${file}`, `core/${file}`);
 
@@ -127,6 +175,9 @@ if (existsSync(path.join(ROOT, 'packages', 'core', 'config', 'workspace-repo.exa
 }
 copy('packages/core/setup/setup.bat', '../setup.bat');
 copy('VERSION', '../VERSION');
+// Keep the release archive self-contained and MIT-compliant.
+for (const file of ['LICENSE', 'README.md', 'README.en.md']) copy(file, `../${file}`);
+copy('docs', '../docs');
 for (const launcher of ['MMCAS-Install.bat', 'MMCAS-Trial.bat', 'MMCAS-doctor.bat', 'MMCAS-Agent.bat']) {
   copy(`packages/core/setup/${launcher}`, `../${launcher}`);
 }

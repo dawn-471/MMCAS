@@ -13,6 +13,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
+import { applyWindowsAcl } from '../secrets/store.mjs';
 
 const args = process.argv.slice(2);
 function arg(name) {
@@ -77,6 +78,8 @@ if (command === 'init') {
   const map = readMap();
   map[role] = pub;
   writeMap(map);
+  const acl = applyWindowsAcl(keysDir, { recursive: true });
+  if (!acl.ok && !acl.skipped) console.warn(`WARN: 密钥目录 ACL 收紧失败: ${acl.error || ''}`);
   console.log(`OK 已更新 ${mapFile}（role=${role}）`);
   process.exit(0);
 }

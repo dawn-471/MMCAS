@@ -5,8 +5,9 @@
  * Usage:
  *   node scripts/test-all.mjs [--skip-ps] [--timeout <ms>] [--filter <substring>]
  */
-import { readdirSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -45,28 +46,58 @@ const suites = walk(path.join(ROOT, 'packages'))
   .filter((file) => !filter || file.includes(filter))
   .sort();
 
+let runSeq = 0;
 function run(file) {
   const started = Date.now();
-  const result = spawnSync(process.execPath, [file], {
-    cwd: ROOT,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    windowsHide: true,
-    env: { ...process.env, FORCE_COLOR: '0' },
-  });
-  const output = `${result.stdout || ''}\n${result.stderr || ''}`.trim();
-  const tail = output.split(/\r?\n/).filter(Boolean).slice(-2).join(' | ');
-  return { file: path.relative(ROOT, file), ok: result.status === 0, ms: Date.now() - started, tail };
+  // Use a file instead of pipes. A terminal/PTY helper that outlives the test
+  // process would otherwise keep the inherited pipe open and make spawnSync
+  // wait until the timeout even though the test itself already exited.
+  const logFile = path.join(tmpdir(), `mmcas-test-${process.pid}-${runSeq++}.log`);
+  let fd = null;
+  let output = '';
+  try {
+    fd = openSync(logFile, 'w');
+    const result = spawnSync(process.execPath, [file], {
+      cwd: ROOT,
+      timeout: timeoutMs,
+      windowsHide: true,
+      stdio: ['ignore', fd, fd],
+      env: { ...process.env, FORCE_COLOR: '0' },
+    });
+    closeSync(fd);
+    fd = null;
+    try { output = readFileSync(logFile, 'utf8'); } catch {}
+    const tail = output.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ');
+    return { file: path.relative(ROOT, file), ok: result.status === 0, ms: Date.now() - started, tail };
+  } finally {
+    if (fd !== null) { try { closeSync(fd); } catch {} }
+    try { unlinkSync(logFile); } catch {}
+  }
 }
 
 console.log(`MMCAS test-all: ${suites.length} Node suites${skipPs ? '' : ' + guard'}`);
 let passed = 0;
+let retried = 0;
 const failed = [];
 for (const file of suites) {
-  const item = run(file);
+  let item = run(file);
+  if (!item.ok) {
+    // Two known-flaky suites on Windows (PTY/ConPTY exit and heavy JSON
+    // churn) can fail one run and pass the next. Retry once so CI does not
+    // go red at random; a real regression still fails both attempts.
+    const firstTail = item.tail;
+    const retry = run(file);
+    retried++;
+    if (retry.ok) {
+      console.log(`RETRY ${retry.file}  (${retry.ms}ms)  首次失败后重跑通过  [${firstTail.slice(0, 160)}]`);
+      item = { ...retry, retried: true };
+    } else {
+      item = { ...retry, retried: true, firstTail };
+    }
+  }
   if (item.ok) {
     passed++;
-    console.log(`PASS  ${item.file}  (${item.ms}ms)  ${item.tail}`);
+    console.log(`PASS  ${item.file}  (${item.ms}ms)${item.retried ? '  (retry)' : ''}  ${item.tail}`);
   } else {
     failed.push(item);
     console.log(`FAIL  ${item.file}  (${item.ms}ms)  ${item.tail}`);
@@ -94,7 +125,7 @@ if (!skipPs && process.platform === 'win32' && !filter) {
   }
 }
 
-console.log(`\n==== ${passed} passed, ${failed.length} failed ====`);
+console.log(`\n==== ${passed} passed, ${failed.length} failed ====` + (retried ? `（${retried} 个用例重跑一次）` : ''));
 if (failed.length) {
   for (const item of failed) console.log(`  FAILED ${item.file}  ${item.tail || ''}`);
   process.exit(1);

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runChecks } from './doctor-lib.mjs';
+import { buildSshCommand } from './ssh-command.mjs';
 
 const ROOT = mkdtempSync(path.join(tmpdir(), 'mmcas-doctor-lib-'));
 const BASE = path.join(ROOT, 'install');
@@ -137,12 +138,19 @@ console.log('\n[DOC7] transport 非法 fail');
 console.log('\n[DOC9] SSH workspace core.sshCommand');
 {
   const keyFile = path.join(HOME, 'secrets', 'coder', 'id_ed25519');
+  const remote = 'git@github.com:team/ws.git';
+  const writeConfig = (sshCommand = '') => writeFileSync(path.join(BASE, 'workspace', '.git', 'config'),
+    `[core]\n\trepositoryformatversion = 0\n${sshCommand ? `\tsshCommand = ${sshCommand}\n` : ''}[remote "origin"]\n\turl = ${remote}\n`);
   writeFileSync(keyFile, 'test-key\n');
-  writeFileSync(path.join(BASE, 'workspace', '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = git@github.com:team/ws.git\n');
+  writeConfig();
   let result = await runChecks(teamOpts);
   let item = result.results.find((entry) => entry.id === 'workspace-ssh-command');
   check('DOC9 缺 sshCommand fail', item && item.level === 'fail', JSON.stringify(item));
-  writeFileSync(path.join(BASE, 'workspace', '.git', 'config'), `[core]\n\trepositoryformatversion = 0\n\tsshCommand = ssh -i "${keyFile.replace(/\\/g, '/')}" -p 443\n[remote "origin"]\n\turl = git@github.com:team/ws.git\n`);
+  writeConfig('ssh -i "' + keyFile.replace(/\\/g, '/') + '" -p 443 -o HostKeyAlias=github.com');
+  result = await runChecks(teamOpts);
+  item = result.results.find((entry) => entry.id === 'workspace-ssh-command');
+  check('DOC9 旧 github.com:443 写法 fail', item && item.level === 'fail' && /HostName=ssh\.github\.com/.test(item.message || ''), JSON.stringify(item));
+  writeConfig(buildSshCommand(remote, keyFile));
   result = await runChecks(teamOpts);
   item = result.results.find((entry) => entry.id === 'workspace-ssh-command');
   check('DOC9 正确 sshCommand ok', item && item.level === 'ok', JSON.stringify(item));
@@ -160,6 +168,31 @@ if (process.platform === 'win32') {
   check('DOC10 secrets-acl ok', item && item.level === 'ok', JSON.stringify(item));
 } else {
   console.log('  SKIP  DOC10 非 Windows');
+}
+
+console.log('\n[DOC11] 手工 doctor 校验 transport 服务就绪');
+{
+  const planFile = path.join(BASE, 'config', 'install-plan.json');
+  mkdirSync(path.dirname(planFile), { recursive: true });
+  writeFileSync(planFile, JSON.stringify({
+    schemaVersion: 1, mode: 'team', role: 'coder', repo: 'git@example.com:team/ws.git',
+    a2aPort: 47199,
+    steps: { tailscale: { enabled: true }, ssh: { enabled: false }, a2a: { enabled: true }, relay: { enabled: false }, sync: { enabled: true } },
+  }, null, 2));
+  writeFileSync(teamFile, JSON.stringify({
+    version: 1,
+    repo: 'git@example.com:team/ws.git',
+    tailscale: { enabled: true },
+    captain: 'coder',
+    permissions: { mode: 'equal' },
+    transport: { profile: 'tailscale-hybrid' },
+  }, null, 2));
+  const fakeEnv = { ...process.env, MMCAS_TAILSCALE_BIN: path.join(ROOT, 'missing-tailscale.exe'), MMCAS_A2A_PORT: '47199' };
+  const result = await runChecks({ ...teamOpts, probe: true, env: fakeEnv });
+  const item = result.results.find((entry) => entry.id === 'transport-tailscale');
+  check('DOC11 缺 Tailscale 在线时 fail', item && item.level === 'fail', JSON.stringify(item));
+  rmSync(planFile, { force: true });
+  writeValidWorkspace();
 }
 
 console.log('\n[DOC8] solo 跳过 team 专属检查');

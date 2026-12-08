@@ -108,11 +108,14 @@ console.log('\n[SB6] SSH 入站脚本使用 v2.0 布局');
 {
   const ssh = readFileSync(path.join(HERE, 'enable-ssh.ps1'), 'utf8');
   check('SB6 openssh.zip 路径正确', !/\.\.\\\.\.\\pkg\\openssh\.zip/.test(ssh) && /\.\.\\\.\.\\openssh\.zip/.test(ssh), 'openssh path');
-  check('SB6 读取运行时 master.pub', /LOCALAPPDATA\\mmcas\\secrets\\master\.pub/i.test(ssh));
-  check('SB6 读取运行时 remote-pubkeys', /LOCALAPPDATA\\mmcas\\secrets\\remote-pubkeys\.json/i.test(ssh));
+  check('SB6 读取运行时 master.pub', /secretsRoot|MmcasHome|MMCAS_HOME/i.test(ssh) && /master\.pub/i.test(ssh));
+  check('SB6 读取运行时 remote-pubkeys', /secretsRoot|MmcasHome|MMCAS_HOME/i.test(ssh) && /remote-pubkeys\.json/i.test(ssh));
   const apply = readFileSync(path.join(HERE, 'setup-apply.ps1'), 'utf8');
   check('SB6 setup-apply 生成 remote-pubkeys.json', /remote-pubkeys\.json/.test(apply) && /remote-key\.pub/.test(apply));
   check('SB6 setup-apply 使用随包 ssh-keygen', /pkg\\git\\usr\\bin\\ssh-keygen\.exe/.test(apply));
+  check('SB6 setup-apply 传递运行时 MMCAS_HOME', /MMCAS_HOME\s*=\s*\$mmcasHome/.test(apply));
+  check('SB6 Tailscale 未就绪会失败', /传输方案需要 Tailscale/.test(apply));
+  check('SB6 A2A 防火墙使用计划端口', /plan\.a2aPort/.test(apply));
 }
 
 console.log('\n[SB5] UAC 取消返回非零');
@@ -145,6 +148,28 @@ process.exit(0);
   const output = (result.stdout || '') + (result.stderr || '');
   check('SB5 UAC 取消 exit1', result.status === 1, `${result.status} ${output.slice(0, 200)}`);
   check('SB5 提示已取消', /cancelled|canceled/i.test(output), output.slice(0, 300));
+}
+
+console.log('\n[SB7] Agent 校验安装计划模式');
+{
+  const dir = path.join(ROOT, 'agent-mode');
+  mkdirSync(path.join(dir, 'config'), { recursive: true });
+  copyFileSync(path.join(HERE, 'MMCAS-Agent.bat'), path.join(dir, 'MMCAS-Agent.bat'));
+  const bin = path.join(ROOT, 'agent-bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(path.join(bin, 'dsh.cmd'), '@echo off\r\necho AGENT_STARTED\r\nexit /b 0\r\n');
+  const planFile = path.join(dir, 'config', 'install-plan.json');
+  const env = { PATH: bin + path.delimiter + process.env.PATH };
+  writeFileSync(planFile, JSON.stringify({ mode: 'solo' }));
+  let result = runBat(dir, 'MMCAS-Agent.bat', [], env);
+  let output = (result.stdout || '') + (result.stderr || '');
+  check('SB7 solo 计划拒绝启动', result.status === 1, `${result.status} ${output.slice(0, 200)}`);
+  check('SB7 提示改用 Trial', /not in team mode/i.test(output), output.slice(0, 300));
+  check('SB7 solo 未启动 dsh', !/AGENT_STARTED/.test(output), output.slice(0, 300));
+  writeFileSync(planFile, JSON.stringify({ mode: 'team' }));
+  result = runBat(dir, 'MMCAS-Agent.bat', [], env);
+  output = (result.stdout || '') + (result.stderr || '');
+  check('SB7 team 计划允许启动', result.status === 0 && /AGENT_STARTED/.test(output), `${result.status} ${output.slice(0, 200)}`);
 }
 
 console.log('\n[SB4] 帮助与启动器');

@@ -14,6 +14,17 @@ sync.config.json
 *.pem
 *.key
 
+# 邀请包/邀请码/安装计划/设备表（仓内运行时生成，含凭据或本机路径）
+mmcas-invite-*.json
+invite-*.json
+invite-code*.txt
+config/install-plan.json
+config/workspace-repo.txt
+devices.json
+master-key/
+remote-keys/
+*.bundle
+
 # 运行期凭据与状态（打包/本机生成，可能含 token、会话内容或命令记录，严禁入仓）
 workspace/
 secrets/

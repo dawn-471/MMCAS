@@ -48,6 +48,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, ope
 import path from 'node:path';
 import os from 'node:os';
 import { readTeamFile, relayConfig, relayRemotes } from '../team/relay.mjs';
+import { validateGitRef, validateGitUrl } from '../team/git-url.mjs';
 
 const HOME = os.homedir();
 const MMCAS_DIR = path.join(HOME, '.mmcas');
@@ -97,6 +98,18 @@ function loadConfig() {
 
 // ---------- 基础设施 ----------
 const cfg = loadConfig();
+if (!validateGitRef(cfg.remote).ok) {
+  console.error(`[mmcas-sync] 配置 remote 非法: ${cfg.remote}`);
+  process.exit(2);
+}
+{
+  const branch = validateGitRef(cfg.branch);
+  if (!branch.ok) {
+    console.error(`[mmcas-sync] 配置 branch 非法: ${cfg.branch}`);
+    process.exit(2);
+  }
+  cfg.branch = branch.ref;
+}
 let RELAY = relayConfig(readTeamFile(cfg.repoDir) || {});
 mkdirSync(cfg.logDir, { recursive: true });
 const LOG_PATH = path.join(cfg.logDir, 'sync.log');
@@ -272,6 +285,12 @@ const CODE_EXT = new Set([
   '.py', '.mjs', '.cjs', '.js', '.ts', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.bat', '.ps1', '.sh',
 ]);
 
+// Credentials must never be auto-committed/pushed from the shared workspace.
+// Keep the patterns deliberately narrow to avoid blocking ordinary docs that
+// mention "sk-test" placeholders.
+const SECRET_FILE_RE = /^(?:\.env(?:\..*)?|id_(?:ed25519|rsa|ecdsa|dsa)|authorized_keys|authkey.*\.txt|apikey.*\.txt|provider\.key|remote-key|a2a-tokens?\.(?:json|txt)|mmcas-invite-.*\.json|invite-.*\.(?:json|txt)|invite-code.*\.txt|.*\.(?:pem|key|p12|pfx|ppk|bundle))$/i;
+const SECRET_CONTENT_RE = /(?:-----BEGIN (?:OPENSSH |RSA |EC |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9]{20,}|tskey-[A-Za-z0-9-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})\b|^\s*MMCAS_PROVIDER_KEY\s*:\s*\S+)/m;
+
 async function changedFiles() {
   const r = await runGit(['status', '--porcelain', '--untracked-files=all']);
   if (r.code !== 0) return null;
@@ -304,6 +323,9 @@ function scanFile(file) {
 
   const blocks = [];
   const warns = [];
+
+  if (SECRET_FILE_RE.test(path.basename(file))) blocks.push('疑似凭据文件（禁止自动提交）');
+  if (SECRET_CONTENT_RE.test(text)) blocks.push('内容命中凭据格式（禁止自动提交）');
 
   // ① 冲突标记：**成对**出现才算（`<<<<<<< ` 与 `>>>>>>> `），避开 markdown 的 `=======` 下划线
   const hasOpen = /^<{7}[ \t]/m.test(text);
@@ -338,6 +360,10 @@ async function healthCheck() {
   const warnHits = [];
   let scanned = 0;
   for (const f of files) {
+    if (SECRET_FILE_RE.test(path.basename(f))) {
+      blockHits.push(`${f} :: 疑似凭据文件（禁止自动提交）`);
+      continue;
+    }
     const ext = path.extname(f).toLowerCase();
     if (ext && !TEXT_EXT.has(ext)) continue;
     const r = scanFile(f);
@@ -401,7 +427,7 @@ async function fetchAndMergeRemote(remote) {
   let remoteHead = '';
   let skipFetch = false;
   const lsStart = Date.now();
-  const ls = await runGit(['ls-remote', remote, `refs/heads/${cfg.branch}`]);
+  const ls = await runGit(['ls-remote', '--', remote, `refs/heads/${cfg.branch}`]);
   phases.lsRemoteMs = Date.now() - lsStart;
   if (ls.code !== 0) {
     return { ok: false, conflict: false, msg: `ls-remote ${remote} 失败: ${ls.err.trim().slice(0, 160)}`, phases };
@@ -488,6 +514,11 @@ let relayReadyKey = '';
 
 async function ensureRelayRemote() {
   if (!RELAY.enabled) { relayReadyKey = ''; return; }
+  const checkedUrl = validateGitUrl(RELAY.url);
+  if (!checkedUrl.ok) {
+    log(`relay URL 非法，已忽略: ${checkedUrl.error}`);
+    return;
+  }
   const readyKey = `${RELAY.remote}|${RELAY.url}`;
   if (readyKey === relayReadyKey) return;
   const list = await runGit(['remote']);

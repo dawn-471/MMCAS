@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { applyRuntimeEnv, runtimePathEntries } from './mmcas.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -87,12 +88,67 @@ console.log('\n[CL7] solo repair 不写 team 配置');
   check('CL7 返回 doctor 状态', result.status === 0 || result.status === 1, String(result.status));
 }
 
+console.log('\n[CL8] team repair 刷新 GitHub SSH 命令');
+{
+  const base = path.join(ROOT, 'team-repair');
+  const home = path.join(ROOT, 'team-repair-home');
+  const secrets = path.join(home, 'secrets', 'coder');
+  const wsGit = path.join(base, 'workspace', '.git');
+  mkdirSync(wsGit, { recursive: true });
+  mkdirSync(secrets, { recursive: true });
+  mkdirSync(path.join(base, 'config'), { recursive: true });
+  const keyFile = path.join(secrets, 'id_ed25519');
+  writeFileSync(keyFile, 'test-key\n');
+  writeFileSync(path.join(base, 'config', 'install-plan.json'), JSON.stringify({
+    schemaVersion: 1, mode: 'team', role: 'coder',
+    repo: 'git@github.com:org/ws.git', secretsDir: secrets,
+  }, null, 2));
+  writeFileSync(path.join(wsGit, 'config'), `[core]\n\trepositoryformatversion = 0\n\tsshCommand = ssh -i "${keyFile.replace(/\\/g, '/')}" -p 443 -o HostKeyAlias=github.com\n[remote "origin"]\n\turl = git@github.com:org/ws.git\n`);
+  run(['repair', '--base', base, '--mode', 'team'], { MMCAS_HOME: home, MMCAS_NO_PATH: '1' });
+  const config = readFileSync(path.join(wsGit, 'config'), 'utf8');
+  check('CL8 刷新为 ssh.github.com', config.includes('HostName=ssh.github.com'), config);
+  check('CL8 保留 runtime key 路径', config.replace(/\\/g, '/').includes(keyFile.replace(/\\/g, '/')), config);
+}
+
 console.log('\n[CL6] PATH 安装脚本静态检查');
 {
   const ps1 = readFileSync(path.join(HERE, 'setup', 'setup-apply.ps1'), 'utf8');
   check('CL6 写 mmcas.bat', /mmcas\.bat/i.test(ps1) && /bin/i.test(ps1));
   check('CL6 使用随包 Node', /pkg\\node/i.test(ps1));
   check('CL6 加入用户 PATH', /SetEnvironmentVariable\('Path'|SetEnvironmentVariable\("Path"|EnvironmentVariableTarget\]::User/i.test(ps1), ps1.slice(0, 120));
+}
+
+console.log('\n[CL9] 安装目录运行时 PATH');
+{
+  const runtimeRoot = path.join(ROOT, 'runtime-root');
+  const runtimeHome = path.join(ROOT, 'runtime-home');
+  for (const dir of [
+    path.join(runtimeRoot, 'pkg', 'node', 'node-v24.23.0-win-x64'),
+    path.join(runtimeRoot, 'pkg', 'git', 'cmd'),
+    path.join(runtimeRoot, 'pkg', 'git', 'usr', 'bin'),
+    path.join(runtimeRoot, 'pkg', 'uv'),
+    path.join(runtimeHome, 'npm-global'),
+  ]) mkdirSync(dir, { recursive: true });
+  const entries = runtimePathEntries(runtimeRoot, runtimeHome);
+  check('CL9 包含 bundled node', entries.some((entry) => entry.includes(path.join('pkg', 'node', 'node-v24.23.0-win-x64'))), entries.join(';'));
+  check('CL9 包含 PortableGit', entries.some((entry) => entry.includes(path.join('pkg', 'git', 'cmd'))), entries.join(';'));
+  check('CL9 包含 ssh-keygen 目录', entries.some((entry) => entry.includes(path.join('pkg', 'git', 'usr', 'bin'))), entries.join(';'));
+  check('CL9 包含 uv', entries.some((entry) => entry.includes(path.join('pkg', 'uv'))), entries.join(';'));
+  check('CL9 包含 pnpm-global', entries.some((entry) => entry.includes('npm-global')), entries.join(';'));
+
+  const base = path.join(ROOT, 'runtime-install');
+  mkdirSync(path.join(base, 'config'), { recursive: true });
+  writeFileSync(path.join(base, 'config', 'install-plan.json'), JSON.stringify({
+    mode: 'team', role: 'coder',
+    mmcasHome: path.join(ROOT, 'custom-home'),
+    dshHome: path.join(ROOT, 'custom-dsh'),
+  }, null, 2));
+  const before = { MMCAS_HOME: process.env.MMCAS_HOME, MMCAS_DSH_HOME: process.env.MMCAS_DSH_HOME };
+  const runtime = applyRuntimeEnv(base);
+  check('CL9 applyRuntimeEnv 使用计划 home', runtime.mmcasHome === path.join(ROOT, 'custom-home') && runtime.dshHome === path.join(ROOT, 'custom-dsh'), JSON.stringify(runtime));
+  check('CL9 写入子进程环境', process.env.MMCAS_HOME === path.join(ROOT, 'custom-home') && process.env.MMCAS_DSH_HOME === path.join(ROOT, 'custom-dsh'));
+  if (before.MMCAS_HOME === undefined) delete process.env.MMCAS_HOME; else process.env.MMCAS_HOME = before.MMCAS_HOME;
+  if (before.MMCAS_DSH_HOME === undefined) delete process.env.MMCAS_DSH_HOME; else process.env.MMCAS_DSH_HOME = before.MMCAS_DSH_HOME;
 }
 
 rmSync(ROOT, { recursive: true, force: true });

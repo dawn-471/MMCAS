@@ -75,7 +75,7 @@ exit /b %ERRORLEVEL%
 :usage
 echo MMCAS universal installer
 echo Usage: MMCAS-Install.bat [--role modeler^|coder^|writer] [--mode team^|solo] [--transport ...]
-echo        [--repo ^<url^>] [--invite ^<file^>] [--invite-code ^<code^>] [--api-key-file ^<file^>]
+echo        [--repo ^<url^>] [--invite ^<file^>] [--invite-code ^<code^>] [--invite-signer ^<pub.pem^>] [--api-key-file ^<file^>]
 echo        [--non-interactive] [--yes]
 exit /b 0
 

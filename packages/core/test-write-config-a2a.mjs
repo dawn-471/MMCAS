@@ -31,6 +31,8 @@ mkdirSync(path.join(BASE, 'workspace'), { recursive: true });
 mkdirSync(DSH_HOME, { recursive: true });
 copyFileSync(path.join(REPO, 'packages', 'coder', 'role.md'), path.join(BASE, 'pkg', 'core', 'role.md'));
 copyFileSync(path.join(REPO, 'packages', 'core', 'standard-preset-021.yml'), path.join(BASE, 'pkg', 'core', 'standard-preset-021.yml'));
+mkdirSync(path.join(BASE, 'pkg', 'core', 'skills', 'mm-test-skill'), { recursive: true });
+writeFileSync(path.join(BASE, 'pkg', 'core', 'skills', 'mm-test-skill', 'SKILL.md'), '# test\n');
 copyFileSync(path.join(REPO, 'packages', 'core', 'config', 'providers.example.yaml'), path.join(BASE, 'config', 'providers.example.yaml'));
 writeFileSync(path.join(BASE, 'pkg', 'core', 'register-workspace.mjs'), 'process.exit(0);\n');
 
@@ -59,6 +61,28 @@ if (r.status !== 0) console.log((r.stderr || r.stdout || '').trim());
   check('WC1 desktop patch 含 a2aPort=19401', /a2aPort:\s*19401/.test(desktopText));
   check('WC1 desktop panel 不再写 legacy port', !/^\s+port:/m.test(desktopText));
   check('WC1 web profile 含 mmcas-panel', /id:\s*mmcas-panel/.test(webText));
+  check('WC1 安装写入 skills manifest', existsSync(path.join(DSH_HOME, 'mmcas-skills.json')));
+}
+
+console.log('\n[WC2] github-only 关闭 A2A 且更新已有 panel');
+{
+  const again = spawnSync(process.execPath, [
+    path.join(REPO, 'packages', 'core', 'write-config.mjs'),
+    '--role', 'coder',
+    '--base', BASE,
+    '--dsh-home', DSH_HOME,
+    '--transport', 'github-only',
+    '--a2a-enabled', 'false',
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, MMCAS_HOME: HOME, MMCAS_A2A_PORT: '19401' },
+    timeout: 30000,
+  });
+  check('WC2 write-config exit0', again.status === 0, (again.stderr || again.stdout || '').trim().slice(0, 160));
+  const webText = readFileSync(path.join(DSH_HOME, 'profiles', 'web', 'cordis.patch.yml'), 'utf8');
+  check('WC2 github-only 写 a2a:false', /a2a:\s*false/.test(webText));
+  check('WC2 已有 panel 仍仅一份', (webText.match(/id:\s*mmcas-panel/g) || []).length === 1);
+  check('WC2 已有 panel 更新 a2aPort', /a2aPort:\s*19401/.test(webText));
 }
 
 rmSync(ROOT, { recursive: true, force: true });

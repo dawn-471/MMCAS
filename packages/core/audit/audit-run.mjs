@@ -63,6 +63,21 @@ function arg(name, def) {
   const i = process.argv.indexOf(`--${name}`);
   return i >= 0 ? process.argv[i + 1] : def;
 }
+
+// Workspace materials (and an optional API key) are sent to this endpoint.
+// Keep the same fence as the panel: loopback HTTP for local bridges, HTTPS for
+// remote endpoints; reject URL-embedded credentials.
+function assertSafeEndpoint(endpoint) {
+  let url;
+  try { url = new URL(String(endpoint || '')); } catch { throw new Error('endpoint 不是合法 URL'); }
+  const host = url.hostname.toLowerCase();
+  const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  if (!(url.protocol === 'https:' || (url.protocol === 'http:' && loopback))) {
+    throw new Error('审核 endpoint 必须是 HTTPS，或本机 http://127.0.0.1/localhost；拒绝明文远程传输');
+  }
+  if (url.username || url.password) throw new Error('审核 endpoint 不能包含用户名/密码');
+  return String(endpoint);
+}
 const flag = (name) => process.argv.includes(`--${name}`);
 const MODE = arg('mode', 'reviewer') === 'guide' ? 'guide' : 'reviewer';
 const ROLE_LABEL = MODE === 'guide' ? 'Guide' : 'Reviewer';
@@ -155,8 +170,17 @@ function resolveExpertConfig() {
   const protocol = pick('protocol', 'protocol', DEFAULTS.protocol);
   const maxFee = Number(arg('max-fee', fromFile.maxFeeCny !== undefined ? fromFile.maxFeeCny : (legacy.maxFeeCny !== undefined ? legacy.maxFeeCny : DEFAULTS.maxFeeCny))) || DEFAULTS.maxFeeCny;
   const apiKeyEnv = arg('api-key-env', fromFile.apiKeyEnv || legacy.apiKeyEnv || null);
+  const safeEndpoint = assertSafeEndpoint(endpoint);
+  let loopback = false;
+  try {
+    const parsed = new URL(safeEndpoint);
+    loopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsed.hostname.toLowerCase());
+  } catch {}
+  if (!loopback && apiKeyEnv === 'MMCAS_PROVIDER_KEY') {
+    throw new Error('远程审核/指导 endpoint 不能使用 MMCAS_PROVIDER_KEY；请配置专用 REVIEWER_API_KEY/GUIDE_API_KEY');
+  }
   const apiKey = readCredRef(credPath, apiKeyEnv);
-  return { mode: MODE, role: ROLE_LABEL, endpoint, model, protocol: (protocol === 'chat' ? 'chat' : 'responses'), maxFeeCny: maxFee, apiKeyEnv, apiKey, hasKey: !!apiKey, source, settingsPath, configPath: cfgPath };
+  return { mode: MODE, role: ROLE_LABEL, endpoint: safeEndpoint, model, protocol: (protocol === 'chat' ? 'chat' : 'responses'), maxFeeCny: maxFee, apiKeyEnv, apiKey, hasKey: !!apiKey, source, settingsPath, configPath: cfgPath };
 }
 
 if (flag('show-config')) {

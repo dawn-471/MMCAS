@@ -29,10 +29,11 @@
 import { createServer } from 'node:http';
 import { readdirSync, readFileSync, writeFileSync, appendFileSync, unlinkSync, existsSync, statSync, mkdirSync, rmSync, renameSync, watch } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import os from 'node:os';
+import { isIP } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { handleMemorySearch } from './memory-api.mjs';
 import { loadA2ACore } from './a2a-core.mjs';
@@ -48,12 +49,22 @@ const VALID_STATUS = ['todo', 'doing', 'done'];
 const VALID_ROLES = ['modeler', 'coder', 'writer'];
 const A2A_ROLES = ['modeler', 'coder', 'writer', 'guide', 'reviewer'];
 const TRANSITIONS = { todo: ['doing'], doing: ['done', 'todo'], done: ['todo'] };
+// Card ids are used as file names. Keep the legacy demo ids (T-DEMO001) while
+// rejecting path separators, dots, whitespace and everything else that could
+// escape tasks/ via path.join.
+const SAFE_CARD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SAFE_SYNC_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export function apply(ctx, config = {}) {
   const instanceId = randomUUID();
   const ws = (config.workspaceDir || process.env.MMCAS_WORKSPACE || '').replace(/\\/g, '/');
   const role = config.role || 'modeler'; // legacy: modeler 全功能；equal: 能力位见 team.json
   const local = String(config.localDir || path.join(os.homedir(), 'AppData', 'Local', 'mmcas')).replace(/\\/g, '/');
+  // Device ids are written to the shared members.json; allow a neutral label
+  // instead of the Windows hostname (which may contain the owner's name).
+  function localDeviceId() {
+    return String(process.env.MMCAS_DEVICE_ID || os.hostname()).trim();
+  }
   const a2aCfg = config.a2a === false ? { enabled: false } : (config.a2a && typeof config.a2a === 'object' ? config.a2a : {});
   const a2aState = {
     enabled: false, running: false, error: null, role,
@@ -73,11 +84,33 @@ export function apply(ctx, config = {}) {
   };
   const expertStore = createExpertStore(path.join(local, 'experts-state.json'));
   expertStore.recoverInterrupted();
+  // workspace/experts/jobs.jsonl and notices are committed and pushed to the
+  // team repository. Never write absolute host paths there: they expose the
+  // member's install path (often containing the Windows user name).
+  function sharedPath(value) {
+    if (!value) return value || null;
+    const text = String(value);
+    if (!ws) return path.basename(text);
+    const relative = path.relative(ws, text);
+    if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+      return relative.replace(/\\/g, '/');
+    }
+    return path.basename(text);
+  }
+  function scrubSharedText(value) {
+    return String(value || '')
+      .replace(/[A-Za-z]:[\\/][^\s"'`]+/g, '<path>')
+      .replace(/\/(?:home|Users)\/[^\s"'`]+/g, '<path>');
+  }
   function mirrorExpertJob(job, extra = {}) {
     try {
       const current = expertStore.get(job.id) || job;
+      const shared = { ...current, host: role, at: new Date().toISOString(), ...extra };
+      shared.reportPath = sharedPath(shared.reportPath);
+      shared.sandbox = sharedPath(shared.sandbox);
+      if (shared.error) shared.error = scrubSharedText(shared.error);
       mkdirSync(path.join(ws, 'experts'), { recursive: true });
-      appendFileSync(path.join(ws, 'experts', 'jobs.jsonl'), JSON.stringify({ ...current, host: role, at: new Date().toISOString(), ...extra }) + '\n');
+      appendFileSync(path.join(ws, 'experts', 'jobs.jsonl'), JSON.stringify(shared) + '\n');
     } catch {}
   }
 
@@ -683,7 +716,7 @@ export function apply(ctx, config = {}) {
         ha,
         lease: currentLease,
         now: Date.now(),
-        device: os.hostname(),
+        device: localDeviceId(),
       });
     } else {
       const isHost = (experts.host || '') === role;
@@ -988,7 +1021,18 @@ export function apply(ctx, config = {}) {
     if (!dims.includes(dimension)) return { ok: false, error: `非法 dimension: ${dimension}（${dims.join('|')}）` };
     if (!expertRunCore || !expertSandboxCore) return { ok: false, error: '专家 runner/sandbox 未找到' };
     const dshBin = experts.dshBin || config.expertDshBin || process.env.MMCAS_DSH_BIN || '';
-    if (!dshBin) return { ok: false, error: '未配置专家 dshBin（team.experts.dshBin 或 config.expertDshBin）' };
+    if (!dshBin) return { ok: false, error: '未配置专家 dshBin（config.expertDshBin 或 MMCAS_DSH_BIN）' };
+    const resolvedDshBin = path.resolve(String(dshBin));
+    const workspaceRoot = path.resolve(ws);
+    const compareBin = process.platform === 'win32' ? resolvedDshBin.toLowerCase() : resolvedDshBin;
+    const compareRoot = process.platform === 'win32' ? workspaceRoot.toLowerCase() : workspaceRoot;
+    if (/^[\\/]{2}/.test(String(dshBin)) || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(String(dshBin))) {
+      return { ok: false, error: 'team.json 的 experts.dshBin 不能是 UNC/网络 URL' };
+    }
+    const relativeToWorkspace = path.relative(compareRoot, compareBin);
+    if (!relativeToWorkspace || (!relativeToWorkspace.startsWith('..') && !path.isAbsolute(relativeToWorkspace))) {
+      return { ok: false, error: 'team.json 的 experts.dshBin 不能指向共享 workspace 内的脚本（可能被执行）' };
+    }
     const include = dimension === 'code'
       ? ['tasks', 'memory', 'workspace/code']
       : dimension === 'direction'
@@ -1023,7 +1067,7 @@ export function apply(ctx, config = {}) {
         ? 'Return your final report as the final answer text; do not write files.'
         : 'Write your final report to report.md in the current directory, then stop.',
     ].filter(Boolean).join('\n');
-    const expertHome = experts.home || config.expertHome || path.join(local, role, 'experts', 'dsh-home');
+    const expertHome = config.expertHome || path.join(local, role, 'experts', 'dsh-home');
     const timeoutMs = Math.min(Math.max(Number(cfg.timeoutMs) || 15 * 60 * 1000, 5000), 60 * 60 * 1000);
     let result;
     try {
@@ -1050,13 +1094,14 @@ export function apply(ctx, config = {}) {
         model,
         sessionId: result.sessionId,
       });
+      const reportRel = path.relative(ws, reportPath).replace(/\\/g, '/');
       try {
         const today = new Date().toISOString().slice(0, 10);
         const stamp = new Date().toISOString().slice(11, 16);
         const memoryDir = path.join(ws, 'memory', role);
         mkdirSync(memoryDir, { recursive: true });
         const summary = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-        appendFileSync(path.join(memoryDir, `${today}.md`), `\n## ${stamp} expert ${mode}\n- card: ${cardId || '-'}\n- dimension: ${dimension}\n- report: ${path.relative(ws, reportPath).replace(/\\/g, '/')}\n- summary: ${summary}\n`);
+        appendFileSync(path.join(memoryDir, `${today}.md`), `\n## ${stamp} expert ${mode}\n- card: ${cardId || '-'}\n- dimension: ${dimension}\n- report: ${reportRel}\n- summary: ${summary}\n`);
       } catch {}
       expertStore.finish(job.id, {
         ok: true,
@@ -1083,7 +1128,7 @@ export function apply(ctx, config = {}) {
             kind: 'info',
             urgency: 'normal',
             scope: cardId || '',
-            body: `${mode === 'reviewer' ? 'Reviewer' : 'Guide'} 报告已生成：${reportPath}（≈¥${estimate.toFixed(2)}，${elapsedS}s）`,
+            body: `${mode === 'reviewer' ? 'Reviewer' : 'Guide'} 报告已生成：${reportRel}（≈¥${estimate.toFixed(2)}，${elapsedS}s）`,
           });
         }
       } catch {}
@@ -1469,8 +1514,10 @@ export function apply(ctx, config = {}) {
         const kv = line.split(':');
         if (kv.length >= 2) fm[kv[0].trim()] = kv.slice(1).join(':').trim();
       }
+      const id = String(fm.id || path.basename(file, '.md')).trim();
+      if (!SAFE_CARD_ID_RE.test(id)) return null;
       const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---/, '').trim();
-      return { ...fm, id: fm.id || path.basename(file, '.md'), body };
+      return { ...fm, id, body };
     } catch { return null; }
   }
   function loadCards() {
@@ -1576,7 +1623,11 @@ export function apply(ctx, config = {}) {
 
   // ---------- 任务 CRUD ----------
   function tasksDir() { return path.join(ws, 'tasks'); }
-  function cardFile(id) { return path.join(tasksDir(), `${id}.md`); }
+  function cardFile(id) {
+    const value = String(id || '').trim();
+    if (!SAFE_CARD_ID_RE.test(value)) throw new Error(`非法任务卡 id: ${id}`);
+    return path.join(tasksDir(), `${value}.md`);
+  }
   function taskcardCli() {
     const candidates = [
       config.coreDir && path.join(config.coreDir, 'taskcard', 'taskcard.mjs'),
@@ -2070,9 +2121,7 @@ export function apply(ctx, config = {}) {
 
   function maskedA2ATokens(tokens) {
     const out = {};
-    for (const [tokenRole, value] of Object.entries(tokens)) {
-      out[tokenRole] = value.length > 8 ? value.slice(0, 4) + '…' + value.slice(-4) : '…';
-    }
+    for (const tokenRole of Object.keys(tokens)) out[tokenRole] = '***';
     return out;
   }
 
@@ -2135,7 +2184,7 @@ export function apply(ctx, config = {}) {
     const members = await ensureMembersCore().catch(() => null);
     if (!members || typeof members.setMemberToken !== 'function') return { ok: false, error: 'members 模块不可用' };
     const info = members.readMembers(ws);
-    const device = os.hostname();
+    const device = localDeviceId();
     const member = (info.roster.members || []).find((item) => item.device === device);
     if (!member) return { ok: false, error: `本机 ${device} 尚未在 members.json 认领` };
     const updated = members.setMemberToken(info.roster, { device, token: value });
@@ -2143,11 +2192,21 @@ export function apply(ctx, config = {}) {
     try { members.writeMembers(ws, updated.roster); } catch (error) { return { ok: false, error: String(error.message || error) }; }
     return { ok: true, device, role: updated.member.role, hash: updated.member.a2aTokenHash };
   }
+  async function publishAndRestartA2A() {
+    try {
+      const published = await publishLocalTokenHash();
+      if (published?.ok) await restartA2A();
+      return published || null;
+    } catch (error) {
+      return { ok: false, error: String(error.message || error) };
+    }
+  }
+
   function clearLocalTokenHash() {
     const members = membersCore;
     if (!members || typeof members.setMemberToken !== 'function') return { ok: false, error: 'members 模块不可用' };
     const info = members.readMembers(ws);
-    const device = os.hostname();
+    const device = localDeviceId();
     const updated = members.setMemberToken(info.roster, { device, token: '' });
     if (!updated.ok) return updated;
     try { members.writeMembers(ws, updated.roster); } catch (error) { return { ok: false, error: String(error.message || error) }; }
@@ -3011,6 +3070,11 @@ export function apply(ctx, config = {}) {
     const d = devs[role_];
     if (!d || !d.ip) return { ok: false, error: `设备 ${role_} 未上线` };
     if (!d.user) return { ok: false, error: `设备 ${role_} 缺少用户名（%LOCALAPPDATA%\\mmcas\\devices.json 的 user 字段）` };
+    // devices.json can be populated from shared workspace docs; never let a
+    // crafted user/host turn into an ssh option or shell fragment.
+    if (!/^[A-Za-z0-9._\\-]+$/.test(String(d.user)) || String(d.user).startsWith('-') || !isIP(String(d.ip))) {
+      return { ok: false, error: `设备 ${role_} 的 user/ip 格式非法` };
+    }
     const keyCandidates = [
       path.join(local, 'remote-keys', role, `mmcas-${role}`),
       path.join(local, 'master-key', 'mmcas-master'),
@@ -3068,17 +3132,21 @@ export function apply(ctx, config = {}) {
   let wheelServer = null; // 发起端 P2P wheelhouse 静态服务
   const wheelTokens = new Set();
 
-  function serveWheelhouse(dir) {
+  function serveWheelhouse(dir, bind = '127.0.0.1') {
     // 返回 Promise<token>：端口被占/监听失败时 reject（原实现静默"成功"，远端拉取必败且难诊断）
     if (wheelServer) { try { wheelServer.close(); } catch {} wheelServer = null; }
     const token = randomUUID().replace(/-/g, '');
     wheelTokens.add(token);
     const srv = createServer((req, res) => {
-      const p = new URL(req.url, 'http://x').pathname;
-      if (!p.startsWith('/' + token)) { res.writeHead(403); res.end('forbidden'); return; }
-      const rel = decodeURIComponent(p.slice(('/' + token).length)) || '/';
-      const target = path.join(dir, rel);
-      if (!target.startsWith(path.resolve(dir))) { res.writeHead(403); res.end(); return; }
+      let p;
+      try { p = new URL(req.url, 'http://x').pathname; } catch { res.writeHead(400); res.end('bad request'); return; }
+      if (p !== '/' + token && !p.startsWith('/' + token + '/')) { res.writeHead(403); res.end('forbidden'); return; }
+      let rel;
+      try { rel = decodeURIComponent(p.slice(('/' + token).length)) || '/'; } catch { res.writeHead(400); res.end('bad path'); return; }
+      const target = path.resolve(dir, '.' + rel);
+      const root = path.resolve(dir);
+      const relative = path.relative(root, target);
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) { res.writeHead(403); res.end(); return; }
       try {
         const buf = readFileSync(target);
         res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length });
@@ -3088,7 +3156,7 @@ export function apply(ctx, config = {}) {
     wheelServer = srv;
     return new Promise((resolve, reject) => {
       srv.once('error', (e) => { wheelServer = null; wheelTokens.delete(token); reject(e); });
-      srv.listen(3213, '0.0.0.0', () => resolve(token));
+      srv.listen(3213, bind, () => resolve(token));
     });
   }
 
@@ -3110,9 +3178,11 @@ export function apply(ctx, config = {}) {
   }
 
   async function prepareWheelhouse(syncId) {
+    const id = String(syncId || '').trim();
+    if (!SAFE_SYNC_ID_RE.test(id)) return { ok: false, error: '非法同步 id' };
     const envDir = path.join(ws, 'environment');
     if (!existsSync(path.join(envDir, 'pyproject.toml'))) return { ok: false, error: '工作区缺少 environment/pyproject.toml（环境基线未初始化）' };
-    const dir = path.join(ws, 'sync', 'wheelhouse-' + syncId);
+    const dir = path.join(ws, 'sync', 'wheelhouse-' + id);
     cleanupWheelhouses(dir);
     mkdirSync(dir, { recursive: true });
     // 1. uv export → requirements（精确版本+hash）
@@ -3129,14 +3199,18 @@ export function apply(ctx, config = {}) {
     const ip = ownTsIp();
     if (!ip) return { ok: false, error: '无法获取本机 Tailscale IP（tailscale 未登录/未上线）——先确认 tailscale status 在线' };
     let token;
-    try { token = await serveWheelhouse(dir); } catch (e) { return { ok: false, error: 'P2P 服务启动失败（3213 端口被占用？）: ' + String(e) }; }
+    try { token = await serveWheelhouse(dir, ip); } catch (e) { return { ok: false, error: 'P2P 服务启动失败（3213 端口被占用？）: ' + String(e) }; }
     return { ok: true, token, ip, dir };
   }
 
   function pullEnvironment(transfer) {
     // 接收端：uv sync --find-links P2P --offline（uv 精确 diff，只装差异）
     const envDir = path.join(ws, 'environment');
-    const url = 'http://' + transfer.ip + ':3213/' + transfer.token + '/';
+    const ip = String((transfer && transfer.ip) || '').trim();
+    const token = String((transfer && transfer.token) || '').trim();
+    if (!isIP(ip)) return { ok: false, out: '', err: '拒绝：transfer.ip 不是合法 IP' };
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(token)) return { ok: false, out: '', err: '拒绝：transfer.token 非法' };
+    const url = 'http://' + ip + ':3213/' + token + '/';
     const r = spawnSync('uv', ['sync', '--find-links', url, '--offline'], { encoding: 'utf8', cwd: envDir, timeout: 1800000, windowsHide: true });
     return { ok: r.status === 0, out: (r.stdout || '').slice(-2000), err: (r.stderr || '').slice(0, 800) };
   }
@@ -3165,13 +3239,77 @@ export function apply(ctx, config = {}) {
     });
   }
 
+  const panelToken = String(config.panelToken || process.env.MMCAS_PANEL_TOKEN || '').trim();
+  function panelTokenOk(req) {
+    if (!panelToken) return true;
+    const header = String(req.headers.authorization || '');
+    const got = header.startsWith('Bearer ') ? header.slice(7) : String(req.headers['x-mmcas-panel-token'] || '');
+    const a = Buffer.from(got, 'utf8');
+    const b = Buffer.from(panelToken, 'utf8');
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+  function loopbackHost(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  }
+  function safeExpertEndpoint(raw, fallback = 'http://127.0.0.1:3220/v1/responses', options = {}) {
+    const endpoint = String(raw === undefined || raw === null ? '' : raw).trim() || fallback;
+    let url;
+    try { url = new URL(endpoint); } catch { return { ok: false, endpoint, error: 'endpoint 不是合法 URL' }; }
+    if (url.protocol === 'https:' && options.allowRemote === true) return { ok: true, endpoint };
+    if (url.protocol === 'http:' && loopbackHost(url.hostname)) return { ok: true, endpoint };
+    return { ok: false, endpoint, error: 'endpoint 只允许本机 http://127.0.0.1/localhost；远程地址需显式 MMCAS_ALLOW_REMOTE_EXPERT_ENDPOINTS=1' };
+  }
+  function safeExpertKeyEnv(raw, allowed) {
+    const value = String(raw === undefined || raw === null ? '' : raw).trim();
+    if (!value) return { ok: true, env: '' };
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(value) || !allowed.includes(value)) {
+      return { ok: false, env: value, error: `apiKeyEnv 只允许 ${allowed.join(' / ')}` };
+    }
+    return { ok: true, env: value };
+  }
+  const EXPERT_KEY_ENVS = ['REVIEWER_API_KEY', 'GUIDE_API_KEY'];
+  const EMBED_KEY_RE = /(?:^|_)EMBED_KEY$/i;
+  function originAllowed(req, sameOrigin) {
+    // Browsers always attach Origin to cross-origin POST/PUT/DELETE. Node
+    // fetch/CLI clients normally send none, so "no Origin" remains allowed for
+    // local tools; every browser origin must be same-origin to this panel.
+    const raw = req.headers.origin;
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (fetchSite === 'cross-site' || fetchSite === 'same-site') return false;
+    if (raw === undefined) return true;
+    if (String(raw).trim() === 'null') return false;
+    let url;
+    try { url = new URL(String(raw)); } catch { return false; }
+    if (url.protocol === 'dsh-app:') return true;
+    if (!sameOrigin) return false; // standalone/test server has no browser UI
+    const host = String(req.headers.host || '').toLowerCase();
+    if (!host) return false;
+    if (url.host.toLowerCase() === host) return true;
+    // localhost and 127.0.0.1 are the same loopback origin for DSH.
+    const originPort = url.port || (url.protocol === 'http:' ? '80' : '443');
+    const hostPort = host.split(':')[1] || (url.protocol === 'http:' ? '80' : '443');
+    return loopbackHost(url.hostname) && loopbackHost(host.split(':')[0]) && originPort === hostPort;
+  }
+  function rejectRequest(res, status, message) {
+    res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(message);
+  }
+
   const handleManagementRequest = async (req, res, options = {}) => {
-    if (!options.sameOrigin) {
-      // Standalone/test server only. Production mounts on DSH's same-origin
-      // /mmcas route, where the browser trust fence below replaces CORS.
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    const sameOrigin = options.sameOrigin === true;
+    if (!originAllowed(req, sameOrigin)) {
+      rejectRequest(res, 403, 'origin not allowed');
+      return;
+    }
+    if (!panelTokenOk(req)) {
+      rejectRequest(res, 401, 'panel token required');
+      return;
+    }
+    if (!sameOrigin) {
+      // Standalone/test data plane: never emit CORS headers. The old wildcard
+      // allowed any web page to drive /api/terminal and /api/exec.
+      res.setHeader('X-Content-Type-Options', 'nosniff');
     } else {
       const connection = typeof ctx.get === 'function' ? ctx.get('connection') : null;
       if (connection && typeof connection.requestRejection === 'function') {
@@ -3335,12 +3473,21 @@ export function apply(ctx, config = {}) {
       const provider = b.provider === 'openai' ? 'openai' : 'hash';
       if (provider === 'openai' && !String(b.endpoint || '').trim()) return json(res, 400, { ok: false, error: 'openai 需要 endpoint' });
       if (provider === 'openai' && !String(b.model || '').trim()) return json(res, 400, { ok: false, error: 'openai 需要 model' });
+      const endpoint = String(b.endpoint || '').trim();
+      if (provider === 'openai') {
+        const checked = safeExpertEndpoint(endpoint, 'https://api.openai.com/v1/embeddings', { allowRemote: true });
+        if (!checked.ok) return json(res, 400, { ok: false, error: checked.error });
+      }
+      const apiKeyEnv = String(b.apiKeyEnv || '').trim();
+      if (apiKeyEnv && !EMBED_KEY_RE.test(apiKeyEnv)) {
+        return json(res, 400, { ok: false, error: 'apiKeyEnv 只允许 *EMBED_KEY（不能指向 provider/expert key）' });
+      }
       const cfg = {
         version: 1,
         provider,
-        endpoint: String(b.endpoint || '').trim(),
+        endpoint,
         model: String(b.model || '').trim(),
-        apiKeyEnv: String(b.apiKeyEnv || '').trim(),
+        apiKeyEnv,
         dim: Math.max(0, Number(b.dim) || 0),
         batchSize: Math.max(0, Number(b.batchSize) || 0),
         timeoutMs: Math.max(0, Number(b.timeoutMs) || 0),
@@ -3609,7 +3756,7 @@ export function apply(ctx, config = {}) {
             const pad = (n) => String(n).padStart(2, '0');
             const nid = 'N-' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds()) + '-' + Math.random().toString(36).slice(2, 4);
             const rec = { id: nid, from: role, to: teamView.team.captain, kind: 'info', urgency: 'normal', scope: '', status: 'pending', at: now.toISOString() };
-            const text = '---\n' + Object.entries(rec).map(([k, v]) => `${k}: ${v}`).join('\n') + '\n---\n## 正文\nReviewer 审核（' + dim + '）完成：报告 ' + r.reportPath + '（耗时 ' + r.elapsedS + 's，估算 ¥' + r.estFee + '）\n';
+            const text = '---\n' + Object.entries(rec).map(([k, v]) => `${k}: ${v}`).join('\n') + '\n---\n## 正文\nReviewer 审核（' + dim + '）完成：报告 ' + sharedPath(r.reportPath) + '（耗时 ' + r.elapsedS + 's，估算 ¥' + r.estFee + '）\n';
             writeFileSync(path.join(dir, nid + '.md'), text);
             auditState.result = { ...r, jobId: job.id, notice: nid };
           } catch {}
@@ -3654,7 +3801,7 @@ export function apply(ctx, config = {}) {
               kind: 'info',
               urgency: 'normal',
               scope: '',
-              body: 'Guide 指导（' + dim + '）完成：报告 ' + r.reportPath + '（耗时 ' + r.elapsedS + 's，估算 ¥' + r.estFee + '）',
+              body: 'Guide 指导（' + dim + '）完成：报告 ' + sharedPath(r.reportPath) + '（耗时 ' + r.elapsedS + 's，估算 ¥' + r.estFee + '）',
             });
             guideState.result = { ...r, jobId: job.id, notice: rec.id };
           } catch {}
@@ -3692,7 +3839,7 @@ export function apply(ctx, config = {}) {
     if (p === '/api/audit/config' && req.method === 'PUT') {
       try {
         const b = await readBody(req);
-        if (b.maxFeeCny !== undefined && !teamView.caps.manageExperts) return json(res, 403, { ok: false, error: '只有 captain/deputy 可修改专家预算阈值' });
+        if (!teamView.caps.manageExperts) return json(res, 403, { ok: false, error: '只有 captain/deputy 可修改审核配置' });
         const mmcasHome = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
         const dshHome = process.env.DSH_HOME || path.join(mmcasHome, 'dsh-home');
         const credPath = path.join(dshHome, '.credentials.yaml');
@@ -3700,9 +3847,15 @@ export function apply(ctx, config = {}) {
         const endpointIn = b.endpoint !== undefined ? String(b.endpoint).trim() : '';
         const envIn = b.apiKeyEnv !== undefined ? String(b.apiKeyEnv).trim() : '';
         const modelIn = b.model !== undefined ? String(b.model).trim() : '';
+        const endpoint = safeExpertEndpoint(endpointIn || cur.endpoint || 'http://127.0.0.1:3220/v1/responses', 'http://127.0.0.1:3220/v1/responses', {
+          allowRemote: config.allowRemoteExpertEndpoints === true || process.env.MMCAS_ALLOW_REMOTE_EXPERT_ENDPOINTS === '1',
+        });
+        if (!endpoint.ok) return json(res, 400, { ok: false, error: endpoint.error });
+        const keyEnv = safeExpertKeyEnv(envIn || cur.apiKeyEnv || 'REVIEWER_API_KEY', EXPERT_KEY_ENVS);
+        if (!keyEnv.ok) return json(res, 400, { ok: false, error: keyEnv.error });
         const nxt = {
-          endpoint: endpointIn || cur.endpoint || 'http://127.0.0.1:3220/v1/responses',
-          apiKeyEnv: envIn || cur.apiKeyEnv || 'REVIEWER_API_KEY',
+          endpoint: endpoint.endpoint,
+          apiKeyEnv: keyEnv.env,
           model: modelIn || cur.model || 'gpt-6-astra',
           protocol: String(b.protocol !== undefined ? b.protocol : (cur.protocol || 'responses')) === 'chat' ? 'chat' : 'responses',
           maxFeeCny: Number(b.maxFeeCny !== undefined ? b.maxFeeCny : (cur.maxFeeCny || 30)) || 30,
@@ -3735,7 +3888,7 @@ export function apply(ctx, config = {}) {
     if (p === '/api/guide/config' && req.method === 'PUT') {
       try {
         const b = await readBody(req);
-        if (b.maxFeeCny !== undefined && !teamView.caps.manageExperts) return json(res, 403, { ok: false, error: '只有 captain/deputy 可修改专家预算阈值' });
+        if (!teamView.caps.manageExperts) return json(res, 403, { ok: false, error: '只有 captain/deputy 可修改指导配置' });
         const mmcasHome = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
         const dshHome = process.env.DSH_HOME || path.join(mmcasHome, 'dsh-home');
         const credPath = path.join(dshHome, '.credentials.yaml');
@@ -3743,9 +3896,15 @@ export function apply(ctx, config = {}) {
         const endpointIn = b.endpoint !== undefined ? String(b.endpoint).trim() : '';
         const envIn = b.apiKeyEnv !== undefined ? String(b.apiKeyEnv).trim() : '';
         const modelIn = b.model !== undefined ? String(b.model).trim() : '';
+        const endpoint = safeExpertEndpoint(endpointIn || cur.endpoint || 'http://127.0.0.1:3220/v1/responses', 'http://127.0.0.1:3220/v1/responses', {
+          allowRemote: config.allowRemoteExpertEndpoints === true || process.env.MMCAS_ALLOW_REMOTE_EXPERT_ENDPOINTS === '1',
+        });
+        if (!endpoint.ok) return json(res, 400, { ok: false, error: endpoint.error });
+        const keyEnv = safeExpertKeyEnv(envIn || cur.apiKeyEnv || 'GUIDE_API_KEY', EXPERT_KEY_ENVS);
+        if (!keyEnv.ok) return json(res, 400, { ok: false, error: keyEnv.error });
         const nxt = {
-          endpoint: endpointIn || cur.endpoint || 'http://127.0.0.1:3220/v1/responses',
-          apiKeyEnv: envIn || cur.apiKeyEnv || 'GUIDE_API_KEY',
+          endpoint: endpoint.endpoint,
+          apiKeyEnv: keyEnv.env,
           model: modelIn || cur.model || 'gpt-6-astra',
           protocol: String(b.protocol !== undefined ? b.protocol : (cur.protocol || 'responses')) === 'chat' ? 'chat' : 'responses',
           maxFeeCny: Number(b.maxFeeCny !== undefined ? b.maxFeeCny : (cur.maxFeeCny || 50)) || 50,
@@ -3942,7 +4101,7 @@ export function apply(ctx, config = {}) {
       const core = await ensureMembersCore().catch(() => null);
       if (!core) return json(res, 500, { ok: false, error: 'members 模块不可用' });
       const info = core.readMembers(ws);
-      const device = os.hostname();
+      const device = localDeviceId();
       return json(res, 200, {
         ok: true,
         roster: info.roster,
@@ -4003,7 +4162,7 @@ export function apply(ctx, config = {}) {
       if (!core) return json(res, 500, { ok: false, error: 'members 模块不可用' });
       const b = await readBody(req);
       if (b.__badEncoding || b.__parseFail) return json(res, 400, { ok: false, error: '请求体解析失败' });
-      const device = String(b.device || os.hostname()).trim();
+      const device = String(b.device || localDeviceId()).trim();
       const info = core.readMembers(ws);
       if (String(b.token || '').trim()) {
         const invites = await ensureInvitesCore().catch(() => null);
@@ -4025,11 +4184,13 @@ export function apply(ctx, config = {}) {
         } catch (error) {
           return json(res, 500, { ok: false, error: String(error.message || error) });
         }
+        const tokenPublished = await publishAndRestartA2A();
         return json(res, 200, {
           ok: true,
           member: invited.member,
           roster: invited.roster,
           invite: { ...invited.invite, codeHash: undefined },
+          tokenPublished,
           doctor: core.membersDoctor(teamView.team, invited.roster, { device }),
         });
       }
@@ -4048,10 +4209,12 @@ export function apply(ctx, config = {}) {
       } catch (error) {
         return json(res, 500, { ok: false, error: String(error.message || error) });
       }
+      const tokenPublished = await publishAndRestartA2A();
       return json(res, 200, {
         ok: true,
         member: result.member,
         roster: result.roster,
+        tokenPublished,
         doctor: core.membersDoctor(teamView.team, result.roster, { device }),
       });
     }
@@ -4109,7 +4272,7 @@ export function apply(ctx, config = {}) {
       const nextRole = String(b.role || '').trim();
       if (!['modeler', 'coder', 'writer'].includes(nextRole)) return json(res, 400, { ok: false, error: `非法 role: ${nextRole}` });
       const members = await ensureMembersCore().catch(() => null);
-      const device = os.hostname();
+      const device = localDeviceId();
       let membersUpdated = false;
       if (members) {
         const info = members.readMembers(ws);
@@ -4129,7 +4292,8 @@ export function apply(ctx, config = {}) {
       const roleModel = String((teamView.team.roleModels || {})[nextRole] || '');
       const result = core.switchRole({ home, role: nextRole, profiles, roleModel });
       if (!result.ok) return json(res, 400, { ok: false, error: (result.errors || result.profiles?.filter((p) => !p.ok).map((p) => p.error) || []).join('; ') });
-      return json(res, 200, { ok: true, ...result, membersUpdated, device, note: result.note });
+      const tokenPublished = await publishAndRestartA2A();
+      return json(res, 200, { ok: true, ...result, membersUpdated, device, tokenPublished, note: result.note });
     }
     if (p === '/api/relay/backup' && req.method === 'POST') {
       if (!(teamView.caps.captain || teamView.caps.deputy)) return json(res, 403, { ok: false, error: '仅 captain/deputy 可导出 relay 备份' });
@@ -4339,27 +4503,36 @@ export function apply(ctx, config = {}) {
     }
     if (p === '/api/env-sync/respond' && req.method === 'POST') {
       const b = await readBody(req);
+      const syncId = String(b.id || '').trim();
+      if (!SAFE_SYNC_ID_RE.test(syncId)) return json(res, 400, { ok: false, error: '非法同步 id' });
       mkdirSync(SYNC_DIR(), { recursive: true });
-      const resp = { id: String(b.id || ''), from: role, agree: !!b.agree, ts: new Date().toISOString() };
+      const resp = { id: syncId, from: role, agree: !!b.agree, ts: new Date().toISOString() };
       writeFileSync(path.join(SYNC_DIR(), `response-${resp.id}-${role}.json`), JSON.stringify(resp, null, 2));
       return json(res, 200, { ok: true });
     }
     if (p === '/api/env-sync/prepare' && req.method === 'POST') {
       const b = await readBody(req);
       if (teamView.team.permissions.mode !== 'equal' && role !== 'modeler') return json(res, 403, { ok: false, error: '环境准备不可用（legacy 下仅 modeler）' });
-      const r = await prepareWheelhouse(String(b.id || ''));
+      const syncId = String(b.id || '').trim();
+      if (!SAFE_SYNC_ID_RE.test(syncId)) return json(res, 400, { ok: false, error: '非法同步 id' });
+      const r = await prepareWheelhouse(syncId);
       if (r.ok) {
-        const tr = { id: String(b.id || ''), from: role, ip: r.ip, token: r.token, dir: r.dir, ts: new Date().toISOString() };
+        // sync/transfer-*.json is committed to the shared workspace; keep the
+        // local wheelhouse path out of it (it contains the user profile path).
+        const tr = { id: syncId, from: role, ip: r.ip, token: r.token, ts: new Date().toISOString() };
         writeFileSync(path.join(SYNC_DIR(), `transfer-${tr.id}.json`), JSON.stringify(tr, null, 2));
-        return json(res, 200, { ok: true, transfer: tr });
+        return json(res, 200, { ok: true, transfer: { ...tr, dir: r.dir } });
       }
       return json(res, 500, r);
     }
     if (p === '/api/env-sync/pull' && req.method === 'POST') {
       const b = await readBody(req);
-      const r = pullEnvironment(b.transfer || {});
+      const transfer = b.transfer && typeof b.transfer === 'object' ? b.transfer : {};
+      const syncId = String(transfer.id || '').trim();
+      if (!SAFE_SYNC_ID_RE.test(syncId)) return json(res, 400, { ok: false, error: '非法同步 id' });
+      const r = pullEnvironment(transfer);
       if (r.ok) {
-        writeFileSync(path.join(SYNC_DIR(), `done-${(b.transfer || {}).id || 'x'}-${role}.json`), JSON.stringify({ ts: new Date().toISOString(), role }), 'utf8');
+        writeFileSync(path.join(SYNC_DIR(), `done-${syncId}-${role}.json`), JSON.stringify({ ts: new Date().toISOString(), role }), 'utf8');
       }
       return json(res, 200, r);
     }
@@ -4423,7 +4596,13 @@ export function apply(ctx, config = {}) {
     if (terminal.pty) { try { terminal.pty.kill(); } catch {} }
     if (terminal.proc) { try { terminal.proc.kill(); } catch {} }
     releasePollerLock();
-    if (server) server.close();
+    if (server) {
+      // Keep-alive sockets from tests/panels would otherwise hold the process
+      // open until their timeout (observed as a 180s test hang).
+      try { server.closeIdleConnections?.(); } catch {}
+      try { server.closeAllConnections?.(); } catch {}
+      server.close();
+    }
   });
   return { collectState, gitSync };
 }

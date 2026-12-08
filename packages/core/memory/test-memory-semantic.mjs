@@ -170,7 +170,7 @@ console.log('\n[S5] 失败不落盘 / 缺 key / dry-run / stats');
     provider: 'openai',
     endpoint: `http://127.0.0.1:${PORT}/v1/embeddings`,
     model: 'mock-embed',
-    apiKeyEnv: 'MMCAS_TEST_MISSING_KEY',
+    apiKeyEnv: 'MMCAS_TEST_MISSING_EMBED_KEY',
   }), 'utf8');
   const noKey = await run(INDEX_CLI, ['--provider', 'openai', '--json'], { MMCAS_HOME: HOME2 });
   check('S5 缺 key exit2 且提示', noKey.code === 2 && /缺少 embeddings API key/.test(noKey.text), noKey.text.slice(0, 120));

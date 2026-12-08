@@ -7,8 +7,8 @@ useDefault = true
 [allowlist]
 description = "MMCAS generated package artifacts"
 paths = [
-  '''build-manifest\.json$''',
-  '''(^|/)pkg/[^/]+\.(msi|zip|exe)$''',
-  '''(^|/)vendor/''',
+  '''(?:^|[\\/])build-manifest\.json$''',
+  '''(?:^|[\\/])pkg[\\/][^\\/]+\.(?:msi|zip|exe)$''',
+  '''(?:^|[\\/])vendor[\\/]''',
 ]
 

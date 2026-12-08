@@ -2,11 +2,11 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildSshCommand, generateDeployKey, isSshRemote, writeA2AToken } from './wizard.mjs';
-import { createKeyBundle, writeKeyBundle } from '../team/keybundle.mjs';
+import { createKeyBundle, writeKeyBundle, generateInviteSigningKey } from '../team/keybundle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..', '..');
@@ -124,6 +124,8 @@ console.log('\n[AP2] team apply（本地 bare repo）');
   spawnSync('git', ['init', '--bare', repo], { encoding: 'utf8' });
   const apiKeyFile = path.join(ROOT, 'api-key.txt');
   writeFileSync(apiKeyFile, 'sk-test-team\n');
+  const tsKeyFile = path.join(ROOT, 'tailscale-authkey.txt');
+  writeFileSync(tsKeyFile, 'tskey-test-audit\n');
   const plan = {
     schemaVersion: 1,
     mmcasVersion: '2.0.0',
@@ -140,7 +142,7 @@ console.log('\n[AP2] team apply（本地 bare repo）');
     },
     createdAt: new Date().toISOString(),
   };
-  const result = runApply(base, plan, ['--generate-deploy-key', '--api-key-file', apiKeyFile]);
+  const result = runApply(base, plan, ['--generate-deploy-key', '--api-key-file', apiKeyFile, '--tailscale-authkey', tsKeyFile]);
   let json = null;
   try { json = JSON.parse(result.stdout); } catch {}
   check('AP2 exit0', result.status === 0, (result.stderr || result.stdout || '').slice(0, 400));
@@ -148,6 +150,8 @@ console.log('\n[AP2] team apply（本地 bare repo）');
   check('AP2 deploy key 生成', existsSync(path.join(home, 'secrets', 'coder', 'id_ed25519')));
   check('AP2 provider.key 写入', existsSync(path.join(home, 'secrets', 'coder', 'provider.key'))
     && readFileSync(path.join(home, 'secrets', 'coder', 'provider.key'), 'utf8').trim() === 'sk-test-team');
+  check('AP2 tailscale authkey 写入运行时 secrets', existsSync(path.join(home, 'secrets', 'coder', 'authkey.txt'))
+    && readFileSync(path.join(home, 'secrets', 'coder', 'authkey.txt'), 'utf8').trim() === 'tskey-test-audit');
   check('AP2 workspace-repo.txt', readFileSync(path.join(base, 'config', 'workspace-repo.txt'), 'utf8').trim() === repo);
   check('AP2 workspace 克隆', existsSync(path.join(base, 'workspace', '.git')));
   check('AP2 team.json 写入', existsSync(path.join(base, 'workspace', 'team.json')));
@@ -179,7 +183,7 @@ console.log('\n[AP3] per-device A2A token');
   check('AP3 二次不换 token', token2 === token1);
 
   const membersFile = path.join(base, 'workspace', 'members.json');
-  writeFileSync(membersFile, JSON.stringify({ version: 1, members: [{ device: 'test-device', person: 'T', role: 'coder', status: 'claimed' }] }, null, 2));
+  writeFileSync(membersFile, JSON.stringify({ version: 1, members: [{ device: hostname(), person: 'T', role: 'coder', status: 'claimed' }] }, null, 2));
   const withMembers = runApply(base, plan, ['--generate-deploy-key']);
   check('AP3 带 members 二次 apply', withMembers.status === 0, (withMembers.stderr || withMembers.stdout || '').slice(0, 200));
   const members = JSON.parse(readFileSync(membersFile, 'utf8'));
@@ -239,10 +243,17 @@ console.log('\n[AP5] SSH deploy key 命令');
   check('AP5 https 不识别', isSshRemote('https://github.com/org/ws.git') === false);
   check('AP5 本地路径不识别', isSshRemote('C:/tmp/ws.git') === false);
   const github = buildSshCommand('git@github.com:org/ws.git', 'C:\\secret dir\\id_ed25519');
-  check('AP5 GitHub 走 443', github.includes('-p 443') && github.includes('HostKeyAlias=github.com'), github);
+  check('AP5 GitHub 走 ssh.github.com:443', github.includes('-p 443') && github.includes('HostName=ssh.github.com') && github.includes('HostKeyAlias=github.com'), github);
+  check('AP5 GitHub 不把 github.com 打到 443', !/github\.com:443/.test(github), github);
   check('AP5 key 路径归一化', github.includes('C:/secret dir/id_ed25519') && github.includes('IdentitiesOnly=yes'), github);
+  const githubExplicit443 = buildSshCommand('ssh://git@github.com:443/org/ws.git', 'C:/keys/id');
+  check('AP5 GitHub ssh://:443 仍走 ssh.github.com', githubExplicit443.includes('-p 443') && githubExplicit443.includes('HostName=ssh.github.com'), githubExplicit443);
+  const githubExplicit22 = buildSshCommand('ssh://git@github.com:22/org/ws.git', 'C:/keys/id');
+  check('AP5 GitHub 显式 22 不强制 443', !githubExplicit22.includes('-p 443') && !githubExplicit22.includes('HostName=ssh.github.com'), githubExplicit22);
   const generic = buildSshCommand('ssh://git@example.com/ws.git', 'C:/keys/id');
-  check('AP5 非 GitHub 不加 443', !generic.includes('-p 443'), generic);
+  check('AP5 非 GitHub 不加 443', !generic.includes('-p 443') && !generic.includes('HostName=ssh.github.com'), generic);
+  const lookalike = buildSshCommand('git@notgithub.com:org/ws.git', 'C:/keys/id');
+  check('AP5 非 github.com 主机不误判', !lookalike.includes('-p 443'), lookalike);
 }
 
 console.log('\n[AP6] 仅邀请包 + 完整 apply');
@@ -253,6 +264,8 @@ console.log('\n[AP6] 仅邀请包 + 完整 apply');
   spawnSync('git', ['init', '--bare', repo], { encoding: 'utf8' });
   const keyDir = path.join(ROOT, 'invite-key');
   const remote = generateDeployKey(keyDir, 'coder');
+  const signing = generateInviteSigningKey(path.join(ROOT, 'invite-signing'));
+  const signingKey = readFileSync(signing.privateFile, 'utf8');
   const masterPub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTMASTER mmcas-master';
   const modelerPub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTMODELER mmcas-modeler';
   const bundle = createKeyBundle({
@@ -267,12 +280,14 @@ console.log('\n[AP6] 仅邀请包 + 完整 apply');
     code: 'invite-apply-code',
     repo,
     transportProfile: 'github-only',
+    signingKey,
   });
   const bundleFile = path.join(ROOT, 'invite-apply.json');
   writeKeyBundle(bundleFile, bundle.bundle);
   const planOnly = spawnSync(process.execPath, [CLI, '--base', base, '--mmcas-home', home,
     '--dsh-home', path.join(home, 'dsh-home'), '--mode', 'team', '--invite', bundleFile,
-    '--invite-code', 'invite-apply-code', '--non-interactive', '--plan-only', '--json'],
+    '--invite-code', 'invite-apply-code', '--invite-signer', signing.publicFile,
+    '--non-interactive', '--plan-only', '--json'],
   { encoding: 'utf8', env: ENV, timeout: 120000 });
   check('AP6 plan-only exit0', planOnly.status === 0, (planOnly.stderr || planOnly.stdout || '').slice(0, 300));
 

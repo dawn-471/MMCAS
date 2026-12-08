@@ -29,6 +29,9 @@ const DSH_HOME = arg('dsh-home') || path.join(os.homedir(), '.dsh');
 const MMCAS_HOME = process.env.MMCAS_HOME || path.join(os.homedir(), 'AppData', 'Local', 'mmcas');
 const SECRETS_DIR = path.resolve(arg('secrets-dir') || path.join(MMCAS_HOME, 'secrets', ROLE));
 const REPO_ARG = arg('repo');
+const TRANSPORT_ARG = String(arg('transport') || '');
+const A2A_ARG = String(arg('a2a-enabled') || '');
+const A2A_ENABLED = A2A_ARG === 'true' ? true : A2A_ARG === 'false' ? false : (TRANSPORT_ARG === 'github-only' ? false : undefined);
 
 // v2.0: role-custom packages embedded credentials in pkg/secrets. Refuse them
 // instead of silently importing stale keys.
@@ -103,6 +106,7 @@ const panelScalars = {
   // Legacy profiles may still carry the old desktop panel port; the panel now
   // uses the same-origin /mmcas route, so remove the stale key on upgrade.
   port: undefined,
+  ...(A2A_ENABLED === undefined ? {} : { a2a: A2A_ENABLED }),
 };
 const IS_MMCAS_HOME = path.resolve(DSH_HOME).toLowerCase().startsWith(path.resolve(MMCAS_HOME).toLowerCase());
 const repairedLinks = repairBrokenLinks(path.join(DSH_HOME, 'profiles'));
@@ -147,6 +151,7 @@ function panelBlock(workspaceDir, role) {
     `    role: ${yamlScalar(role)}`,
     `    coreDir: ${yamlScalar(coreDir.replace(/\\/g, '/'))}`,
     `    a2aPort: ${A2A_PORT}`,
+    ...(A2A_ENABLED === undefined ? [] : [`    a2a: ${A2A_ENABLED}`]),
   ].join('\n');
 }
 function mergeMcasEntries(profileDir, blocks, roleText, options = {}) {
@@ -203,7 +208,7 @@ function provisionDesktop(webPatch, roleText) {
     if (block) patch = upsertEntry(patch, id, block);
   }
   writeText(path.join(desktopProfile, 'cordis.patch.yml'), patch);
-  console.log('[mmcas] 桌面 profile 已更新（面板走 dsh-app:///mmcas 同源路由，无需端口配置；用 start-desktop.bat 启动）');
+  console.log('[mmcas] 桌面 profile 已更新（面板走 dsh-app:///mmcas 同源路由，无需端口配置；用官方 DSH 桌面端并设置对应 DSH_HOME 启动）');
 }
 
 if (existsSync(roleFile) && existsSync(panelPkg)) {
@@ -216,6 +221,7 @@ if (existsSync(roleFile) && existsSync(panelPkg)) {
     systemPrompt: systemPromptBlock(roleText),
     preset: presetBlock(roleText, presetTpl),
     panel: panelBlock(workspace, ROLE),
+    panelScalars,
   };
   ensureProfileScaffold(webProfile, { name: 'dsh-profile-web', bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] });
   mergeProfileManifest(webProfile, {
@@ -265,13 +271,22 @@ const skillsSrc = skillsRoot;
 if (existsSync(skillsSrc)) {
   const skillsDst = path.join(DSH_HOME, 'skills');
   mkdirSync(skillsDst, { recursive: true });
+  const installedSkills = [];
   for (const entry of readdirSync(skillsSrc)) {
     const s = path.join(skillsSrc, entry);
     if (statSync(s).isDirectory()) {
       rmSync(path.join(skillsDst, entry), { recursive: true, force: true });
       cpSync(s, path.join(skillsDst, entry), { recursive: true });
+      installedSkills.push(entry);
     }
   }
+  // switch-role.mjs uses this manifest to remove the previous role's skills.
+  writeFileSync(path.join(DSH_HOME, 'mmcas-skills.json'), JSON.stringify({
+    version: 1,
+    role: ROLE,
+    skills: installedSkills.sort(),
+    installedAt: new Date().toISOString(),
+  }, null, 2) + '\n');
   console.log('[mmcas] 角色 skills 已拷入 <DSH_HOME>/skills/');
 }
 

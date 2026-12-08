@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { normalizeTransport } from './transport.mjs';
+import { validateGitRef, validateGitUrl } from './git-url.mjs';
 
 export const RELAY_REMOTE = 'mmcas-relay';
 export const GITHUB_REMOTE = 'origin';
@@ -53,17 +54,21 @@ export function relayRemotes(info, defaultRemote = GITHUB_REMOTE) {
 export function probeRelay({ gitBin = 'git', url = '', branch = 'main', timeoutMs = 8000 } = {}) {
   const target = String(url || '').trim();
   if (!target) return { ok: false, empty: false, error: '未配置 relay URL' };
-  const result = spawnSync(gitBin, ['ls-remote', target, `refs/heads/${branch}`], {
+  const checkedUrl = validateGitUrl(target);
+  if (!checkedUrl.ok) return { ok: false, empty: false, url: '', error: checkedUrl.error };
+  const checkedBranch = validateGitRef(branch);
+  if (!checkedBranch.ok) return { ok: false, empty: false, url: checkedUrl.url, error: checkedBranch.error };
+  const result = spawnSync(gitBin, ['ls-remote', '--', target, `refs/heads/${checkedBranch.ref}`], {
     encoding: 'utf8',
     windowsHide: true,
     timeout: Math.max(1000, Number(timeoutMs) || 8000),
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
   });
   if (result.status !== 0) {
-    return { ok: false, empty: false, url: target, error: String(result.stderr || result.stdout || result.error || 'relay 不可达').trim().slice(0, 300) };
+    return { ok: false, empty: false, url: checkedUrl.url, error: String(result.stderr || result.stdout || result.error || 'relay 不可达').trim().slice(0, 300) };
   }
   const head = String(result.stdout || '').trim().split(/\s+/)[0] || '';
-  return { ok: true, empty: !head, head, url: target, branch };
+  return { ok: true, empty: !head, head, url: checkedUrl.url, branch };
 }
 
 export function backupFile(outDir, now = new Date()) {  const stamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);

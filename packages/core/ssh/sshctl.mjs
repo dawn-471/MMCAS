@@ -14,6 +14,7 @@
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import os from 'node:os';
 
@@ -106,8 +107,8 @@ if (cmd === 'discover') {
     const role = (text.match(/-\s*(?:\u89d2\u8272|Role)[:：]\s*(\w+)/) || [])[1];
     const user = (text.match(/-\s*(?:Windows\s*\u7528\u6237\u540d|User)[:：]\s*(\S+)/) || [])[1];
     const hostname = (text.match(/-\s*(?:\u4e3b\u673a\u540d|Host)[:：]\s*(\S+)/) || [])[1];
-    if (!role || !user || !['coder', 'writer'].includes(role)) {
-      console.warn(`跳过 ${f}（解析失败或缺角色/用户名）`);
+    if (!role || !user || !['coder', 'writer'].includes(role) || user.startsWith('-') || !/^[A-Za-z0-9._\\-]+$/.test(user)) {
+      console.warn(`跳过 ${f}（解析失败、缺角色/用户名或用户名非法）`);
       continue;
     }
     devs[role] = { ...(devs[role] || {}), user, hostname };
@@ -133,6 +134,10 @@ if (cmd === 'shell' || cmd === 'copy' || cmd === 'pull') {
   }
   if (!d.user) {
     console.error(`设备 ${role} 缺少用户名。请在 ${DEVICES} 中填写 user 字段（Slave 的 Windows 用户名，安装完成后从其 workspace/docs/device-info.md 同步）`);
+    process.exit(2);
+  }
+  if (!/^[A-Za-z0-9._\\-]+$/.test(String(d.user)) || !isIP(String(d.host))) {
+    console.error(`设备 ${role} 的 user/host 格式非法：${d.user}@${d.host}`);
     process.exit(2);
   }
   if (!existsSync(MASTER_KEY)) {

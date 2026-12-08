@@ -55,6 +55,20 @@ function intInRange(value, fallback, min, max) {
   return Math.min(Math.max(parsed, min), max);
 }
 
+// Memory text (which may include competition notes and local paths) is sent to
+// this endpoint when semantic search is enabled. Match the panel fence.
+function assertSafeEmbedEndpoint(endpoint) {
+  let url;
+  try { url = new URL(String(endpoint || '')); } catch { throw new Error('embeddings endpoint 不是合法 URL'); }
+  const host = url.hostname.toLowerCase();
+  const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  if (!(url.protocol === 'https:' || (url.protocol === 'http:' && loopback))) {
+    throw new Error('embeddings endpoint 必须是 HTTPS，或本机 http://127.0.0.1/localhost；拒绝明文远程传输');
+  }
+  if (url.username || url.password) throw new Error('embeddings endpoint 不能包含用户名/密码');
+  return String(endpoint);
+}
+
 export function resolveEmbedConfig(cli = {}) {
   const filePath = cli.embedConfig || process.env.MMCAS_EMBED_CONFIG || memoryEmbedConfigPath();
   const file = readJson(filePath) || {};
@@ -66,6 +80,12 @@ export function resolveEmbedConfig(cli = {}) {
   const apiKeyEnv = cli.apiKeyEnv !== undefined
     ? cli.apiKeyEnv
     : (env.MMCAS_EMBED_API_KEY_ENV !== undefined ? env.MMCAS_EMBED_API_KEY_ENV : (file.apiKeyEnv !== undefined ? file.apiKeyEnv : EMBED_DEFAULTS.apiKeyEnv));
+  if (provider === 'openai') {
+    assertSafeEmbedEndpoint(endpoint);
+    if (apiKeyEnv && !/(?:^|_)EMBED_KEY$/i.test(String(apiKeyEnv))) {
+      throw new Error('embeddings apiKeyEnv 只允许 *EMBED_KEY（不能指向 provider/expert key）');
+    }
+  }
   const dim = intInRange(cli.dim || env.MMCAS_EMBED_DIM || file.dim || EMBED_DEFAULTS.dim, EMBED_DEFAULTS.dim, 0, 8192);
   const batchSize = intInRange(cli.batchSize || env.MMCAS_EMBED_BATCH_SIZE || file.batchSize || EMBED_DEFAULTS.batchSize, EMBED_DEFAULTS.batchSize, 1, 128);
   const timeoutMs = intInRange(cli.timeoutMs || env.MMCAS_EMBED_TIMEOUT_MS || file.timeoutMs || EMBED_DEFAULTS.timeoutMs, EMBED_DEFAULTS.timeoutMs, 1000, 120000);

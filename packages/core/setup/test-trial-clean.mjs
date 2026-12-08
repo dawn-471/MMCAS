@@ -43,13 +43,14 @@ if (RELEASE_ZIP) {
   mkdirSync(path.join(INSTALL, 'pkg', 'core', 'demo'), { recursive: true });
   mkdirSync(path.join(INSTALL, 'pkg', 'plugins', 'dsh-panel-mmcas'), { recursive: true });
   mkdirSync(path.join(INSTALL, 'config'), { recursive: true });
-  for (const file of ['wizard.mjs', 'doctor-lib.mjs', 'doctor.mjs', 'env.bat', 'setup.bat', 'plan-query.mjs', 'setup-apply.ps1']) {
+  for (const file of ['wizard.mjs', 'doctor-lib.mjs', 'doctor.mjs', 'env.bat', 'setup.bat', 'plan-query.mjs', 'setup-apply.ps1', 'ssh-command.mjs']) {
     copy(`packages/core/setup/${file}`, `pkg/core/setup/${file}`);
   }
   for (const file of ['write-config.mjs', 'profile-patch.mjs', 'write-role-presets.mjs', 'switch-provider.mjs', 'standard-preset-021.yml', 'register-workspace.mjs', 'mmcas.mjs']) {
     copy(`packages/core/${file}`, `pkg/core/${file}`);
   }
   copy('packages/core/team/transport.mjs', 'pkg/core/team/transport.mjs');
+  copy('packages/core/team/git-url.mjs', 'pkg/core/team/git-url.mjs');
   copy('packages/core/team/keybundle.mjs', 'pkg/core/team/keybundle.mjs');
   copy('packages/core/secrets/store.mjs', 'pkg/core/secrets/store.mjs');
   copy('packages/core/demo/trial-workspace', 'pkg/core/demo/trial-workspace');

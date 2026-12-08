@@ -135,7 +135,7 @@ git 保底：冲突永不静默丢失，冲突文件由人类裁决。
 队友计算机能力不强，**不注册任何外部服务**（无 GitHub/Tailscale 账号）：
 
 - **git**：PortableGit 便携版塞包（免安装）。仓库访问用部署者预生成的细粒度 deploy key（每队友一把、限单仓、可吊销），通过加密邀请包在运行时导入 `secrets\<role>\id_ed25519`，**不进入安装 zip**。git author 署名各自角色。
-- **Tailscale**：部署者后台预生成 auth key（设过期时间 + tag），通过邀请包在运行时导入 `secrets\<role>\authkey.txt`；setup 提权阶段读取并执行 `tailscale up --authkey=...`。设备归入部署者 tailnet；ACL 即互控开关。
+- **Tailscale**：部署者后台预生成 auth key（设过期时间 + tag），通过邀请包在运行时导入 `secrets\<role>\authkey.txt`；setup 提权阶段读取后经环境变量 `TS_AUTHKEY` 执行 `tailscale up`（不把 key 放到进程命令行）。设备归入部署者 tailnet；ACL 即互控开关。
 - **运行环境**：Node 24 LTS 便携 + pnpm + uv（Windows 单文件）随包；**官方 DSH 由用户自行安装**，MMCAS 只提供插件，setup/doctor 检测 `>=0.2.1-rc.3 <0.3.0`，Node 低于 24.9.0 直接 FAIL。
 - **API 多源**：见 §5.5。
 
@@ -767,7 +767,7 @@ node {CORE}/taskcard/taskcard.mjs report tasks <id> --as <role> \
 ## 25. v1.8 传输 / 配对 / relay
 
 - **传输方案**：`team.transport.profile` 四选一；首次向导必须显式选择，缺依赖返回结构化 `errors[{code,field,message,fix}]`；`Transport Doctor` 复用同一批检查。
-- **成员/邀请**：`members.json`（device→person→role/captain）与 `invites.json`（只存 token 哈希）。面板/配对邀请默认 24h、一次性、角色绑定；captain 邀请仅当前 captain 可发且需确认；可选下载邀请 JSON。注意这与 v2.0 `keybundle` 邀请包是两套机制：后者为加密 + TTL + 可吊销，当前无服务端一次性状态。
+- **成员/邀请**：`members.json`（device→person→role/captain）与 `invites.json`（只存 token 哈希）。面板/配对邀请默认 24h、一次性、角色绑定；captain 邀请仅当前 captain 可发且需确认；可选下载邀请 JSON。注意这与 v2.0 `keybundle` 邀请包是两套机制：后者为加密 + 元数据认证 + TTL，当前无服务端一次性状态和单独吊销列表。
 - **relay**：`relay-hybrid` 用 Tailscale 内 bare git remote 作为快事实源、GitHub 镜像；`relay-only` 只用 relay，panel 同步前检查备份年龄（默认 24h）并支持 `git bundle` 导出。panel 与 sync-daemon 都按 relay 优先、hybrid 失败回落 origin；真实 relay 宿主/三端验收待做。
 - **角色 preset / 切换**：`write-role-presets.mjs` 在一个 profile 内生成 modeler/coder/writer 三个 `@deepseek-ai/dsh-agent-preset`，默认 `agent-preset-registry`；`switch-role.mjs` 改 `mmcas-panel.role` + 默认 preset，并切换 skills/git author/`team.roleModels`，记录 `mmcas-active-role.json`。已有非空会话不能原地换，需新建会话并重启。
 - **公开通用包（v2.0）**：`pack.mjs` 只生成 `MMCAS-<version>-universal`（三角色资产/skills + 面板 + vendor），零凭据；`wizard.mjs` 首次选择 `team|solo`，team 通过 `keybundle.mjs` 邀请包在运行时写入 `%LOCALAPPDATA%\mmcas\secrets\<role>`；`MMCAS_MULTI_PRESET=1` 生成三 preset。旧 `--role`/`--edition team` 包被拒绝。

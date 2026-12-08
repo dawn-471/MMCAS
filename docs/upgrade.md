@@ -23,10 +23,10 @@ workspace\                 # 工作区仓（或直接 git push）
 ## 升级步骤
 
 1. 下载 `MMCAS-<version>-universal.zip`，解压到**新目录**（不要覆盖旧安装目录）。
-2. 双击 `MMCAS-Install.bat`，选择：
-   - 团队成员：`team` + 邀请包/邀请码；
-   - 只想看面板：`solo`。
-3. 向导会复用 `%LOCALAPPDATA%\mmcas` 下的 secrets 与 dsh-home；已存在的 workspace 不会被覆盖。
+2. 双击 `MMCAS-Install.bat`，按提示选择 `team` 或 `solo`：
+   - 团队成员：邀请包/邀请码，或工作区 Git URL；
+   - 只想看面板：`solo`（也可直接双击 `MMCAS-Trial.bat`）。
+3. 向导会复用 `%LOCALAPPDATA%\mmcas` 下的 secrets 与 dsh-home。若要继续使用旧 workspace，请把它复制/移动到新安装目录的 `workspace\`（必须保留 `.git` 和 origin），不要让它变成非空但非 git 的目录。
 4. 运行 `MMCAS-doctor.bat`，确认 0 FAIL。
 5. 确认新安装可用后，再删除旧安装目录。
 

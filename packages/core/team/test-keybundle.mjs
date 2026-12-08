@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createKeyBundle, openKeyBundle, writeKeyBundle, readKeyBundle, writeKeyBundleFiles } from './keybundle.mjs';
+import { createKeyBundle, openKeyBundle, writeKeyBundle, readKeyBundle, writeKeyBundleFiles, generateInviteSigningKey, verifyKeyBundleSignature } from './keybundle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, 'keybundle.mjs');
@@ -38,6 +38,44 @@ console.log('\n[KB1] 加密/解密');
   check('KB1 过期拒绝', expired.ok === false && /过期/.test(expired.error), JSON.stringify(expired));
 }
 
+console.log('\n[KB1b] 元数据认证（TTL/角色/meta 不可篡改）');
+{
+  const created = createKeyBundle({
+    role: 'coder',
+    payload,
+    code: 'aad-code',
+    repo: 'git@x/y.git',
+    transportProfile: 'tailscale-hybrid',
+    ttlHours: 1,
+    now: Date.now() - 2 * 3600 * 1000,
+  });
+  check('KB1b 原始包已过期', openKeyBundle(created.bundle, 'aad-code').ok === false);
+  const revived = JSON.parse(JSON.stringify(created.bundle));
+  revived.expiresAt = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
+  const revivedResult = openKeyBundle(revived, 'aad-code');
+  check('KB1b 篡改 expiresAt 拒绝', revivedResult.ok === false && /损坏|错误/.test(revivedResult.error || ''), JSON.stringify(revivedResult));
+  const fresh = createKeyBundle({
+    role: 'coder',
+    payload,
+    code: 'aad-code',
+    repo: 'git@x/y.git',
+    transportProfile: 'tailscale-hybrid',
+    ttlHours: 24,
+  });
+  const roleChanged = JSON.parse(JSON.stringify(fresh.bundle));
+  roleChanged.role = 'modeler';
+  const roleResult = openKeyBundle(roleChanged, 'aad-code');
+  check('KB1b 篡改 role 拒绝', roleResult.ok === false && /损坏|错误/.test(roleResult.error || ''), JSON.stringify(roleResult));
+  const metaChanged = JSON.parse(JSON.stringify(fresh.bundle));
+  metaChanged.meta.repo = 'git@evil.example:org/ws.git';
+  const metaResult = openKeyBundle(metaChanged, 'aad-code');
+  check('KB1b 篡改 meta.repo 拒绝', metaResult.ok === false && /损坏|错误/.test(metaResult.error || ''), JSON.stringify(metaResult));
+  const legacy = JSON.parse(JSON.stringify(created.bundle));
+  legacy.version = 1;
+  const legacyResult = openKeyBundle(legacy, 'aad-code');
+  check('KB1b v1 旧包拒绝', legacyResult.ok === false && /旧版邀请包/.test(legacyResult.error || ''), JSON.stringify(legacyResult));
+}
+
 console.log('\n[KB2] 文件落盘');
 {
   const created = createKeyBundle({ role: 'writer', payload, code: 'code-2', ttlHours: 1 });
@@ -54,6 +92,12 @@ console.log('\n[KB2] 文件落盘');
   check('KB2 CLI open 成功', open.status === 0 && existsSync(path.join(ROOT, 'cli-out', 'a2a-token.txt')), open.stderr || open.stdout.slice(0, 160));
   const bad = spawnSync(process.execPath, [CLI, 'open', '--bundle', file, '--code', 'bad', '--out', path.join(ROOT, 'cli-bad')], { encoding: 'utf8', windowsHide: true });
   check('KB2 CLI 错误码非零', bad.status !== 0 && /错误|损坏/.test(bad.stderr || ''), bad.stderr.slice(0, 120));
+  const defaultHome = path.join(ROOT, 'default-home');
+  const openedDefault = spawnSync(process.execPath, [CLI, 'open', '--bundle', file, '--code', 'code-2'], {
+    encoding: 'utf8', windowsHide: true, env: { ...process.env, MMCAS_HOME: defaultHome },
+  });
+  check('KB2 CLI 默认输出到运行时 secrets', openedDefault.status === 0
+    && existsSync(path.join(defaultHome, 'secrets', 'writer', 'apikey.txt')), openedDefault.stderr || openedDefault.stdout.slice(0, 160));
 }
 
 console.log('\n[KB3] CLI 创建');
@@ -98,6 +142,26 @@ console.log('\n[KB4] 入站公钥负载');
   check('KB4 CLI 自动带上 remote-key.pub', cliOpened.ok === true
     && cliOpened.payload.remotePubkeys.modeler === remotePubkeys.modeler, JSON.stringify(cliOpened.payload || {}).slice(0, 240));
   check('KB4 CLI 带上 master.pub', cliOpened.ok === true && cliOpened.payload.masterPub === masterPub);
+}
+
+console.log('\n[KB5] 邀请包 Ed25519 签名');
+{
+  const signing = generateInviteSigningKey(path.join(ROOT, 'signing'));
+  check('KB5 keygen 成功', signing.ok === true && !!signing.fingerprint, JSON.stringify(signing));
+  const privatePem = readFileSync(signing.privateFile, 'utf8');
+  const created = createKeyBundle({ role: 'writer', payload: { apiKey: 'sk-signed' }, code: 'signed-code', signingKey: privatePem });
+  check('KB5 签名已写入', created.ok === true && created.bundle.signature && created.bundle.signature.alg === 'ed25519', JSON.stringify(created.bundle && created.bundle.signature));
+  const opened = openKeyBundle(created.bundle, 'signed-code', Date.now(), { trustedSigner: readFileSync(signing.publicFile, 'utf8'), requireSigned: true });
+  check('KB5 可信签名校验通过', opened.ok === true && opened.signed === true && opened.verified === true, JSON.stringify(opened));
+  const noSigner = openKeyBundle(created.bundle, 'signed-code', Date.now(), { requireSigned: true });
+  check('KB5 无 signer 时 requireSigned 拒绝', noSigner.ok === false && /签名公钥/.test(noSigner.error), noSigner.error);
+  const tampered = JSON.parse(JSON.stringify(created.bundle));
+  tampered.cipher.data = Buffer.from('tampered').toString('base64');
+  const tamperedResult = verifyKeyBundleSignature(tampered, readFileSync(signing.publicFile, 'utf8'));
+  check('KB5 篡改密文签名失败', tamperedResult.ok === false, JSON.stringify(tamperedResult));
+  const unsigned = createKeyBundle({ role: 'writer', payload: {}, code: 'unsigned-code' });
+  const unsignedResult = openKeyBundle(unsigned.bundle, 'unsigned-code', Date.now(), { requireSigned: true });
+  check('KB5 未签名包默认拒绝', unsignedResult.ok === false && /未签名/.test(unsignedResult.error), unsignedResult.error);
 }
 
 rmSync(ROOT, { recursive: true, force: true });

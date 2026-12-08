@@ -18,6 +18,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { DEFAULT_TRANSPORT, normalizeTransport, recommendTransport, validateTransport, TRANSPORT_PROFILE_IDS } from './transport.mjs';
+import { validateGitUrl } from './git-url.mjs';
 export { TRANSPORT_PROFILES, TRANSPORT_PROFILE_IDS, DEFAULT_TRANSPORT, normalizeTransport, recommendTransport, validateTransport, transportDoctor } from './transport.mjs';
 export { readTeamFile, relayConfig, relayRemotes, probeRelay, createGitBundle } from './relay.mjs';
 
@@ -162,6 +163,15 @@ export function validateTeam(team) {
   if (team.deputy && !ROLES.includes(team.deputy)) errors.push(`deputy 非法: ${team.deputy}`);
   if (!MODES.includes(team.permissions?.mode)) errors.push(`permissions.mode 非法: ${team.permissions?.mode}`);
   if (team.repo && typeof team.repo !== 'string') errors.push('repo 必须是字符串');
+  else if (typeof team.repo === 'string' && team.repo.trim()) {
+    const repoCheck = validateGitUrl(team.repo);
+    if (!repoCheck.ok) errors.push(`repo 非法: ${repoCheck.error}`);
+  }
+  const relayUrl = team.transport && team.transport.relay ? String(team.transport.relay.url || '').trim() : '';
+  if (relayUrl) {
+    const relayCheck = validateGitUrl(relayUrl);
+    if (!relayCheck.ok) errors.push(`relay URL 非法: ${relayCheck.error}`);
+  }
   if (team.roleModels !== undefined) {
     if (!team.roleModels || typeof team.roleModels !== 'object' || Array.isArray(team.roleModels)) errors.push('roleModels 必须是对象');
     else for (const [key, value] of Object.entries(team.roleModels)) {

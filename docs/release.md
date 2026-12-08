@@ -15,6 +15,7 @@ MMCAS-<version>-universal.zip.sha256
 - 通过 `verify-public-package`；
 - 通过 gitleaks；
 - `VERSION` 与 tag 一致；
+- 含 `LICENSE`、`README.md`、`README.en.md` 与 `docs/`（安装/安全文档可离线查看）；
 - `build-manifest.json` 含 `version/commit/builtAt/files{path:sha256}`。
 
 ## 本地演练
@@ -32,7 +33,7 @@ node scripts/release-check.mjs --tag v2.0.0 --zip build/MMCAS-2.0.0-universal.zi
 
 1. Node 24；
 2. `bash scripts/download-vendor.sh`（缓存 `vendor/`）；
-3. `node scripts/test-all.mjs`；
+3. `node scripts/test-all-mapped.mjs`（Windows 端口映射副本；CI 与本地一致）；
 4. `node scripts/pack.mjs --out build/ci --no-zip`；
 5. `verify-public-package`；
 6. gitleaks；

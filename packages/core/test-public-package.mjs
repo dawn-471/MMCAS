@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { verifyPublicPackage } from '../../scripts/verify-public-package.mjs';
@@ -55,6 +55,11 @@ console.log('\n[PP3] 敏感文件名');
     ['remote-key', 'remote-key'],
     ['a2a-token.txt', 'a2a-token.txt'],
     ['invite-bundle.json', 'invite-bundle.json'],
+    ['mmcas-invite-coder.json', 'mmcas-invite-coder.json'],
+    ['invite-code.txt', 'invite-code.txt'],
+    ['devices.json', 'devices.json'],
+    ['install-plan.json', 'install-plan.json'],
+    ['workspace-backup.bundle', 'workspace-backup.bundle'],
     ['providers.yaml', 'providers.yaml'],
     ['deploy.key', 'deploy.key'],
   ];
@@ -72,9 +77,46 @@ console.log('\n[PP4] 私钥内容');
   const dir = cleanPackage('with-private-key');
   mkdirSync(path.join(dir, 'pkg', 'core'), { recursive: true });
   writeFileSync(path.join(dir, 'pkg', 'core', 'notes.txt'), '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n');
-  const result = verifyPublicPackage(dir);
+  let result = verifyPublicPackage(dir);
   check('PP4 ok=false', result.ok === false);
   check('PP4 命中私钥内容', result.violations.some((item) => /private key/i.test(item.message || '')), JSON.stringify(result.violations));
+  writeFileSync(path.join(dir, 'pkg', 'core', 'notes.txt'), '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n');
+  result = verifyPublicPackage(dir);
+  check('PP4 命中 PKCS#8 私钥内容', result.ok === false && result.violations.some((item) => /private key/i.test(item.message || '')), JSON.stringify(result.violations));
+}
+
+console.log('\n[PP4b] Tailscale auth key / 本机用户路径');
+{
+  const dir = cleanPackage('with-tskey');
+  writeFileSync(path.join(dir, 'pkg', 'core', 'notes.txt'), 'auth: tskey-auth-k1234567890abcdefghijklmnop\n');
+  let result = verifyPublicPackage(dir);
+  check('PP4b 命中 tskey-auth-', result.ok === false && result.violations.some((item) => /Tailscale/i.test(item.message || '')), JSON.stringify(result.violations));
+
+  const docs = cleanPackage('with-user-path');
+  mkdirSync(path.join(docs, 'docs'), { recursive: true });
+  writeFileSync(path.join(docs, 'docs', 'note.md'), 'path: C:/Users/realperson/AppData/Local/mmcas\n');
+  result = verifyPublicPackage(docs);
+  check('PP4b 命中真实用户路径', result.ok === false && result.violations.some((item) => item.rule === 'local-user-path'), JSON.stringify(result.violations));
+  writeFileSync(path.join(docs, 'docs', 'note.md'), 'path: C:/Users/<user>/AppData/Local/mmcas\npath2: C:/Users/you/.mmcas\n');
+  result = verifyPublicPackage(docs);
+  check('PP4b 占位符不误报', result.ok === true, JSON.stringify(result.violations));
+}
+
+console.log('\n[PP5] 测试文件不随公开包发布');
+{
+  const dir = cleanPackage('with-tests');
+  mkdirSync(path.join(dir, 'pkg', 'core', 'test'), { recursive: true });
+  writeFileSync(path.join(dir, 'pkg', 'core', 'test', 'test-internal.mjs'), 'export {};\n');
+  let result = verifyPublicPackage(dir);
+  check('PP5 test 目录命中', result.ok === false && result.violations.some((item) => item.rule === 'test-artifact'), JSON.stringify(result.violations));
+  rmSync(path.join(dir, 'pkg', 'core', 'test'), { recursive: true, force: true });
+  writeFileSync(path.join(dir, 'pkg', 'core', 'test-standalone.mjs'), 'export {};\n');
+  result = verifyPublicPackage(dir);
+  check('PP5 test-*.mjs 命中', result.ok === false && result.violations.some((item) => item.rule === 'test-artifact'), JSON.stringify(result.violations));
+  unlinkSync(path.join(dir, 'pkg', 'core', 'test-standalone.mjs'));
+  writeFileSync(path.join(dir, 'pkg', 'core', 'test.mjs'), 'export {};\n');
+  result = verifyPublicPackage(dir);
+  check('PP5 test.mjs 命中', result.ok === false && result.violations.some((item) => item.rule === 'test-artifact'), JSON.stringify(result.violations));
 }
 
 rmSync(ROOT, { recursive: true, force: true });

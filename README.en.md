@@ -35,7 +35,7 @@ v2.0 also offers **panel trial (solo)**: installs only the dsh panel plus a loca
 ### 3. I am the captain / deployer
 
 1. Prepare a private git workspace repository.
-2. Generate an encrypted, time-limited invite bundle and code with `keybundle` (see [docs/invite.md](docs/invite.md)).
+2. Generate an encrypted, time-limited, Ed25519-signed invite bundle and code with `keybundle` (see [docs/invite.md](docs/invite.md)).
 3. Send the universal zip, the bundle, and the code through separate channels.
 4. Ask members to run `MMCAS-doctor.bat` after installation.
 
@@ -69,7 +69,7 @@ mmcas doctor --json
 - The package contains **no** `pkg/secrets`, deploy key, auth key, API key, or A2A token.
 - Team credentials live in `%LOCALAPPDATA%\mmcas\secrets\<role>\`, ACL-restricted to the current user + SYSTEM.
 - Model API keys are referenced by dsh `.credentials.yaml` (`MMCAS_PROVIDER_KEY`), never written back to `providers.yaml`.
-- Invite codes are encrypted, time-limited and revocable; there is no server-side single-use state, so manage one bundle per device. Wrong/expired bundles write no secrets.
+- Invite bundles are encrypted with authenticated metadata (TTL/role/repo/transport) and, since v2.0, signed with the deployer's Ed25519 key; members verify with `--invite-signer`. There is no server-side single-use state, so manage one bundle per device. Revoke by rotating/revoking the bundled deploy key, Tailscale auth key and API key. Wrong, expired or tampered bundles write no secrets.
 - See [docs/security.md](docs/security.md) for incident handling.
 
 ## Features
