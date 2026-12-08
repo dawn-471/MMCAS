@@ -101,12 +101,17 @@ for (const file of suites) {
   } else {
     failed.push(item);
     console.log(`FAIL  ${item.file}  (${item.ms}ms)  ${item.tail}`);
-    // The child's stdout normally stays in a temp file; print the last 40
-    // lines on failure so CI logs show the actual assertion, not just the tail.
+    // The child's stdout normally stays in a temp file; print every failing
+    // assertion plus a longer tail so CI logs show the real cause.
     const lines = String(item.log || '').split(/\r?\n/).filter(Boolean);
+    const fails = lines.filter((line) => /^\s+FAIL\s+/.test(line));
+    if (fails.length) {
+      console.log(`----- ${item.file} (failing assertions: ${fails.length}) -----`);
+      for (const line of fails.slice(0, 40)) console.log(line);
+    }
     if (lines.length) {
-      console.log(`----- ${item.file} (last ${Math.min(40, lines.length)} lines) -----`);
-      console.log(lines.slice(-40).join('\n'));
+      console.log(`----- ${item.file} (last ${Math.min(120, lines.length)} lines) -----`);
+      console.log(lines.slice(-120).join('\n'));
       console.log('----- end -----');
     }
   }

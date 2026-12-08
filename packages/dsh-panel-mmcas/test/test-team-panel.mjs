@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { apply } from '../lib/index.js';
 
@@ -24,6 +25,18 @@ async function waitPort(port, tries = 50) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return false;
+}
+// Fixed 5xxxx/4xxxx test ports can fall inside WinNAT/Hyper-V reserved ranges
+// on CI runners. Allocate ephemeral ports instead.
+async function freePort() {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      server.close(() => resolve(port));
+    });
+  });
 }
 async function startInstance({ ws, localDir, port, role }) {
   const disposers = [];
@@ -68,7 +81,7 @@ let writer;
 console.log('\n[PT1] legacy 权限');
 {
   const ws = makeWs('legacy', null);
-  legacy = await startInstance({ ws, localDir: path.join(ROOT, 'local-legacy'), port: 59001, role: 'coder' });
+  legacy = await startInstance({ ws, localDir: path.join(ROOT, 'local-legacy'), port: await freePort(), role: 'coder' });
   const state = await legacy.get('/api/state');
   check('PT1 legacy mode', state.capabilities?.mode === 'legacy', JSON.stringify(state.capabilities || {}));
   check('PT1 legacy coder createCard=false', state.capabilities?.createCard === false);
@@ -80,9 +93,9 @@ console.log('\n[PT2] equal 三端建卡');
 {
   const ws = makeWs('equal', equalTeam);
   const local = path.join(ROOT, 'local-equal');
-  coder = await startInstance({ ws, localDir: local, port: 59002, role: 'coder' });
-  modeler = await startInstance({ ws, localDir: local, port: 59003, role: 'modeler' });
-  writer = await startInstance({ ws, localDir: local, port: 59004, role: 'writer' });
+  coder = await startInstance({ ws, localDir: local, port: await freePort(), role: 'coder' });
+  modeler = await startInstance({ ws, localDir: local, port: await freePort(), role: 'modeler' });
+  writer = await startInstance({ ws, localDir: local, port: await freePort(), role: 'writer' });
   const coderState = await coder.get('/api/state');
   check('PT2 equal mode/captain', coderState.capabilities?.mode === 'equal' && coderState.capabilities?.captain === true, JSON.stringify(coderState.team || {}));
   let result = await coder.post('/api/tasks', { title: 'coder 卡', owner: 'writer', priority: 'P0' });
@@ -122,7 +135,7 @@ console.log('\n[PT4] 回程卡');
 console.log('\n[PT5] 非法 team.json');
 {
   const ws = makeWs('bad', { version: 1, captain: 'nobody', permissions: { mode: 'equal' } });
-  const bad = await startInstance({ ws, localDir: path.join(ROOT, 'local-bad'), port: 59005, role: 'coder' });
+  const bad = await startInstance({ ws, localDir: path.join(ROOT, 'local-bad'), port: await freePort(), role: 'coder' });
   const state = await bad.get('/api/state');
   check('PT5 teamError 可见', !!state.teamError && /captain/.test(state.teamError), state.teamError || '');
   const result = await bad.post('/api/tasks', { title: 'x', owner: 'coder' });

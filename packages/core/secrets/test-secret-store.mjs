@@ -50,7 +50,7 @@ console.log('\n[SS3] 权限');
   if (process.platform === 'win32') {
     const acl = applyWindowsAcl(dir);
     check('SS3 applyWindowsAcl 成功', acl.ok === true, acl.error || String(acl.output || '').split(/\r?\n/)[0]);
-    check('SS3 ACL 输出包含当前用户', acl.ok === true && new RegExp(process.env.USERNAME || '.', 'i').test(acl.output || ''), String(acl.output || '').slice(0, 200));
+    check('SS3 ACL 记录当前用户', acl.ok === true && Boolean(acl.user), acl.user || String(acl.output || '').slice(0, 120));
   } else {
     check('SS3 非 Windows 跳过 ACL', applyWindowsAcl(dir).skipped === true);
   }

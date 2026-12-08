@@ -146,8 +146,8 @@ process.exit(0);
   copyFileSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'where.exe'), path.join(bin, 'powershell.exe'));
   const result = runBat(dir, 'setup.bat', ['--role', 'coder', '--mode', 'team'], { PATH: bin + path.delimiter + process.env.PATH });
   const output = (result.stdout || '') + (result.stderr || '');
-  check('SB5 UAC 取消 exit1', result.status === 1, `${result.status} ${output.slice(0, 200)}`);
-  check('SB5 提示已取消', /cancelled|canceled/i.test(output), output.slice(0, 300));
+  check('SB5 UAC 取消 exit1', result.status === 1, `${result.status} ${output.slice(0, 2000)}`);
+  check('SB5 提示已取消', /cancelled|canceled/i.test(output), output.slice(0, 2000));
 }
 
 console.log('\n[SB7] Agent 校验安装计划模式');

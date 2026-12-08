@@ -75,25 +75,34 @@ function dshCliVersion(platform, env) {
 const ACL_ALLOWED_SIDS = new Set(['S-1-5-18', 'S-1-5-32-544']);
 function inspectAcl(dir, env) {
   if (process.platform !== 'win32') return { ok: false, skipped: true, error: 'not Windows' };
-  const script = [
-    "$ErrorActionPreference='Stop'",
-    `$p='${String(dir).replace(/'/g, "''")}'`,
-    '$a=Get-Acl -LiteralPath $p',
-    '$ids=@($a.Access | ForEach-Object { try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { "UNRESOLVED" } })',
-    '$u=([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value',
-    '@{user=$u; ids=$ids; inherited=@($a.Access | Where-Object { $_.IsInherited }).Count} | ConvertTo-Json -Compress',
-  ].join('; ');
-  const result = run('powershell.exe', ['-NoProfile', '-Command', script], { env });
+  // Parse `icacls <dir>` instead of Get-Acl: GitHub runners can have a
+  // PSModulePath that makes Windows PowerShell 5.1 fail to autoload
+  // Microsoft.PowerShell.Security ("module could not be loaded"), which broke
+  // doctor on CI while passing locally.
+  // Use System32\whoami.exe: in an MSYS/Git-Bash PATH a bare `whoami` resolves
+  // to coreutils and returns only "zengx", which never matches icacls'
+  // "DOMAIN\\user" principal names.
+  const systemRoot = env.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
+  let who = run(path.join(systemRoot, 'System32', 'whoami.exe'), [], { env });
+  if (who.error || who.status !== 0) who = run('whoami', [], { env });
+  const user = String(who.stdout || '').trim();
+  const result = run('icacls', [dir], { env });
   if (result.error || result.status !== 0) {
     return { ok: false, skipped: false, error: result.error?.message || String(result.stderr || result.stdout || `exit ${result.status}`).trim() };
   }
-  try {
-    const parsed = JSON.parse(String(result.stdout || '').trim());
-    const ids = Array.isArray(parsed.ids) ? parsed.ids.map(String) : (parsed.ids ? [String(parsed.ids)] : []);
-    return { ok: true, user: String(parsed.user || ''), ids, inherited: Number(parsed.inherited) || 0 };
-  } catch (error) {
-    return { ok: false, skipped: false, error: String(error.message || error) };
+  const entries = [];
+  let inherited = 0;
+  // icacls prints the directory on the same line as the first ACE
+  // ("C:\path NT AUTHORITY\SYSTEM:(OI)(CI)(F)") and subsequent ACEs indented.
+  // Match "principal:(flags)" anywhere; the colon before "(" excludes paths.
+  const text = String(result.stdout || '');
+  const aceRe = /(?:^|\s)((?:[A-Za-z0-9 ._$-]+\\)+[A-Za-z0-9 ._$-]+):((?:\([^()]*\))+)/g;
+  let match;
+  while ((match = aceRe.exec(text)) !== null) {
+    if (/\(I\)/i.test(match[2])) { inherited++; continue; }
+    entries.push(match[1].trim());
   }
+  return { ok: true, user, ids: entries, entries, inherited };
 }
 
 function desktopCandidates(env) {
@@ -347,9 +356,13 @@ export async function runChecks(options = {}) {
       if (!acl.ok) {
         fail('secrets-acl', `secrets ACL could not be read: ${acl.error || 'unknown'}`, `icacls "${secretsDir}" /reset /T /C 后重新运行安装/repair`);
       } else {
-        const bad = acl.ids.filter((sid) => sid !== acl.user && !ACL_ALLOWED_SIDS.has(sid));
-        const hasSystem = acl.ids.includes('S-1-5-18');
-        const hasUser = acl.ids.includes(acl.user);
+        const principals = acl.entries || acl.ids || [];
+        const isSystem = (name) => /\\(?:system|administrators)$/i.test(name) || /^(?:nt authority\\system|builtin\\administrators)$/i.test(name);
+        const shortName = (value) => String(value || '').split('\\').pop().trim().toLowerCase();
+        const isUser = (name) => shortName(acl.user) !== '' && shortName(name) === shortName(acl.user);
+        const bad = principals.filter((name) => !isUser(name) && !isSystem(name));
+        const hasSystem = principals.some(isSystem);
+        const hasUser = principals.some(isUser);
         if (!bad.length && hasSystem && hasUser) {
           ok('secrets-acl', acl.inherited ? 'current user + SYSTEM (inherited allowed SIDs only)' : 'current user + SYSTEM only');
         } else {

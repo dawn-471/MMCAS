@@ -343,6 +343,7 @@ console.log('\n[AP7] 提权 apply 复用计划中的自定义 home');
   check('AP7 doctor 0 fail', json && json.doctor && json.doctor.counts && json.doctor.counts.fail === 0, JSON.stringify(json && json.doctor && json.doctor.counts));
 }
 
-rmSync(ROOT, { recursive: true, force: true });
+console.log('ROOT=' + ROOT);
+if (!process.env.MMCAS_KEEP_TEMP) rmSync(ROOT, { recursive: true, force: true });
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 if (fail) process.exit(1);

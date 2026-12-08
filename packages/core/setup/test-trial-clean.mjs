@@ -97,7 +97,7 @@ const result = spawnSync('cmd.exe', ['/d', '/s', '/c', 'MMCAS-Trial.bat'], {
   cwd: INSTALL, encoding: 'utf8', env, timeout: 300000,
 });
 const output = (result.stdout || '') + (result.stderr || '');
-check('TC1 exit0', result.status === 0, output.slice(-500));
+check('TC1 exit0', result.status === 0, output.slice(-4000));
 check('TC1 解压随包 Node', existsSync(path.join(INSTALL, 'pkg', 'node', 'node.exe'))
   || (existsSync(path.join(INSTALL, 'pkg', 'node')) && readdirSync(path.join(INSTALL, 'pkg', 'node')).some((name) => name.startsWith('node-'))), output.slice(-200));
 const planFile = path.join(INSTALL, 'config', 'install-plan.json');

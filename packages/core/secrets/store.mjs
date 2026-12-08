@@ -6,7 +6,7 @@
  * (current user + SYSTEM only). Writes are atomic so an interrupted setup does
  * not leave a half-written key behind.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
@@ -71,34 +71,60 @@ export function applyWindowsAcl(dir, options = {}) {
   if (process.platform !== 'win32') return { ok: true, skipped: true, output: '' };
   const target = path.resolve(dir);
   if (!existsSync(target)) return { ok: false, skipped: false, error: `目录不存在: ${target}`, output: '' };
-  const who = run('whoami', []);
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  let who = run(path.join(systemRoot, 'System32', 'whoami.exe'), []);
+  if (who.error || who.status !== 0) who = run('whoami', []);
   const user = String(who.stdout || '').trim() || process.env.USERNAME || os.userInfo().username;
   if (!user) return { ok: false, skipped: false, error: '无法识别当前用户', output: '' };
   const recursive = options.recursive === true;
   // /reset first: /grant:r only replaces the grants for the listed principals,
   // so an explicit Everyone/Users ACE otherwise survives both tightening and
-  // the doctor's old "(I) + username" check. Reset children too, but only add
-  // inheritable grants to the directory: passing (OI)(CI) with /T would leave
-  // regular files with an empty DACL on Win32-OpenSSH/Windows.
+  // the doctor's check. Reset children too, but only add inheritable grants to
+  // the directory: passing (OI)(CI) with /T would leave regular files with an
+  // empty DACL on Win32-OpenSSH/Windows.
+  //
+  // /reset can return non-zero when a child file is locked (second apply on an
+  // existing secrets dir). It only clears old ACEs; it must never block the
+  // grant below, or the directory would stay on the reset (empty/inherited)
+  // ACL while callers believe it was tightened.
   const reset = run('icacls', [target, '/reset', ...(recursive ? ['/T', '/C'] : [])]);
-  if (reset.error || reset.status !== 0) {
-    return {
-      ok: false, skipped: false, user,
-      error: reset.error?.message || `${reset.stdout || ''}${reset.stderr || ''}`.trim() || `icacls reset exit ${reset.status}`,
-      output: `${reset.stdout || ''}${reset.stderr || ''}`.trim(),
+  const resetOutput = `${reset.stdout || ''}${reset.stderr || ''}`.trim();
+  const resetOk = !reset.error && reset.status === 0;
+  // Grant on every directory, without /T: /grant with (OI)(CI) plus /T applies
+  // the inheritable flags to regular files too and leaves them with an empty
+  // DACL. Children inherit from their nearest directory, so granting each
+  // directory explicitly tightens the whole tree while files keep inherited ACL.
+  const dirs = [target];
+  if (recursive) {
+    const walk = (dir) => {
+      let entries = [];
+      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const child = path.join(dir, entry.name);
+        dirs.push(child);
+        walk(child);
+      }
     };
+    walk(target);
   }
-  const result = run('icacls', [
-    target,
-    '/inheritance:r',
-    '/grant:r', `${user}:(OI)(CI)F`,
-    '/grant:r', '*S-1-5-18:(OI)(CI)F',
-  ]);
-  const output = `${reset.stdout || ''}${result.stdout || ''}${result.stderr || ''}`.trim();
-  if (result.error || result.status !== 0) {
-    return { ok: false, skipped: false, user, error: result.error?.message || output || `icacls exit ${result.status}`, output };
+  const failedDirs = [];
+  const outputs = [];
+  for (const dir of dirs) {
+    const result = run('icacls', [
+      dir,
+      '/inheritance:r',
+      '/grant:r', `${user}:(OI)(CI)F`,
+      '/grant:r', '*S-1-5-18:(OI)(CI)F',
+    ]);
+    outputs.push(`${result.stdout || ''}${result.stderr || ''}`.trim());
+    if (result.error || result.status !== 0) failedDirs.push(`${dir}: ${result.error?.message || `exit ${result.status}`}`);
   }
-  return { ok: true, skipped: false, user, output };
+  const output = `${resetOutput}${outputs.join('\n')}`.trim();
+  if (failedDirs.length) {
+    return { ok: false, skipped: false, user, error: failedDirs.join('; '), output, resetOk };
+  }
+  return { ok: true, skipped: false, user, output, resetOk };
 }
 
 export function ensureRoleSecretsDir(mmcasHome, role) {
