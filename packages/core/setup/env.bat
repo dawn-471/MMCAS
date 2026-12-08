@@ -11,7 +11,15 @@ if not defined NODEDIR for /d %%d in ("pkg\node\node-*") do set "NODEDIR=%%d"
 if not defined NODEDIR (
   if not exist "pkg\node.zip" goto env_fail
   echo [mmcas] Extracting bundled Node...
-  powershell -NoProfile -Command "Expand-Archive -Force 'pkg\node.zip' 'pkg\node'" >nul 2>&1
+  if not exist "pkg\node" mkdir "pkg\node" >nul 2>&1
+  rem Prefer bsdtar (bundled with Windows 10 1803+): Expand-Archive needs the
+  rem Microsoft.PowerShell.Archive module, which can fail to autoload on CI
+  rem runners whose PSModulePath points at PowerShell 7 modules.
+  if exist "%SystemRoot%\System32\tar.exe" (
+    "%SystemRoot%\System32\tar.exe" -xf "pkg\node.zip" -C "pkg\node" >nul 2>&1
+  ) else (
+    powershell -NoProfile -Command "Expand-Archive -Force 'pkg\node.zip' 'pkg\node'" >nul 2>&1
+  )
   for /d %%d in ("pkg\node\node-*") do set "NODEDIR=%%d"
 )
 if not defined NODEDIR goto env_fail
@@ -27,7 +35,12 @@ if not exist "pkg\git\cmd\git.exe" (
 if not exist "pkg\uv\uv.exe" (
   if exist "pkg\uv.zip" (
     echo [mmcas] Extracting uv...
-    powershell -NoProfile -Command "Expand-Archive -Force 'pkg\uv.zip' 'pkg\uv'" >nul 2>&1
+    if not exist "pkg\uv" mkdir "pkg\uv" >nul 2>&1
+    if exist "%SystemRoot%\System32\tar.exe" (
+      "%SystemRoot%\System32\tar.exe" -xf "pkg\uv.zip" -C "pkg\uv" >nul 2>&1
+    ) else (
+      powershell -NoProfile -Command "Expand-Archive -Force 'pkg\uv.zip' 'pkg\uv'" >nul 2>&1
+    )
   )
 )
 rem PortableGit's OpenSSH tools (ssh-keygen/ssh/scp) live in usr\bin, not cmd.
@@ -46,7 +59,7 @@ if exist "%NODEBIN%corepack.cmd" (
 where pnpm >nul 2>&1
 if not errorlevel 1 goto env_pnpm_ok
 if exist "%NODEBIN%npm.cmd" (
-  echo [mmcas] Installing pnpm (one-time)...
+  echo [mmcas] Installing pnpm - one-time...
   call "%NODEBIN%npm.cmd" install -g pnpm@11.22.0 --prefix "%LOCALAPPDATA%\mmcas\npm-global" >nul 2>&1
   set "PATH=%LOCALAPPDATA%\mmcas\npm-global;%PATH%"
 )
