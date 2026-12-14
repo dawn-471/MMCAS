@@ -63,7 +63,7 @@ v2.0 另外提供 **面板试用（solo / trial）**：只安装 dsh 面板 + �
 |---|---|
 | 操作系统 | Windows 10/11 x64（v2.0 不支持 Linux/macOS） |
 | 磁盘 | 约 500 MB（含随包 Node 24 / PortableGit / Tailscale / uv） |
-| DSH | 官方 DeepSeek Harness **CLI**（`MMCAS-Trial`/`MMCAS-Agent` 使用 `dsh` 命令），`>=0.2.1-rc.3 <0.3.0`；桌面端需自行启动并设置 `DSH_HOME` |
+| DSH | 官方 DeepSeek Harness **CLI**（`MMCAS-Trial`/`MMCAS-Agent` 使用 `dsh` 命令），`>=0.2.1-rc.3 <0.4.0`；桌面端需自行启动并设置 `DSH_HOME` |
 | Node | 随包 Node 24 LTS（>=24.9.0，DSH CLI 要求） |
 | Git / uv / pnpm | Git 与 uv 随包；pnpm 11 由 setup 通过 corepack/npm 准备（需要网络） |
 | 网络 | team 模式需要访问 git remote；tailscale/relay 方案另需对应网络 |

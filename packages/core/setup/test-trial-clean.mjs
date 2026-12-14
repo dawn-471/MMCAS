@@ -63,7 +63,7 @@ if (RELEASE_ZIP) {
     copy(`packages/core/setup/${launcher}`, `pkg/core/setup/${launcher}`);
   }
   writeFileSync(path.join(INSTALL, 'pkg', 'plugins', 'dsh-panel-mmcas', 'package.json'), JSON.stringify({
-    name: '@mmcas/dsh-panel', version: '2.0.0', type: 'module', engines: { dsh: '>=0.2.1-rc.3 <0.3.0' },
+    name: '@mmcas/dsh-panel', version: '2.0.0', type: 'module', engines: { dsh: '>=0.2.1-rc.3 <0.4.0' },
   }, null, 2));
 
   try { linkSync(path.join(REPO, 'vendor', 'node.zip'), path.join(INSTALL, 'pkg', 'node.zip')); }

@@ -10,7 +10,7 @@
 | Git | 随包 `pkg/portablegit.exe`，自动解压到 `pkg/git` |
 | uv | 随包 `pkg/uv.zip`（环境同步用） |
 | pnpm 11 | setup 通过 Node 自带 corepack 或 npm 准备（需要网络） |
-| DSH | 用户自行安装官方 CLI，`>=0.2.1-rc.3 <0.3.0`；`MMCAS-Trial`/`MMCAS-Agent` 使用 `dsh` 命令 |
+| DSH | 用户自行安装官方 CLI，`>=0.2.1-rc.3 <0.4.0`；`MMCAS-Trial`/`MMCAS-Agent` 使用 `dsh` 命令 |
 | Tailscale/OpenSSH | 仅 tailscale/SSH 传输方案；setup 在 UAC 阶段安装 |
 
 ## 1. 选择安装路径
@@ -92,8 +92,8 @@ mmcas doctor --fix     # 仅安全修复：建目录/修链接/清 stale port/�
 | UAC 被拒绝/取消 | 只有 Tailscale/SSH 方案需要管理员；可改 `--transport github-only` |
 | 杀软拦截 | 将安装目录加入信任；PortableGit/Tailscale MSI 可能被拦截，可手动安装后重跑 |
 | 代理问题 | `HTTPS_PROXY` 供 vendor/下载；模型 API 代理在 dsh 设置中配置 |
-| DSH 缺失/版本错 | 安装官方 `>=0.2.1-rc.3 <0.3.0`；`dsh --version` 自检 |
-| DSH 0.3+ | 明确不支持；doctor 会 FAIL，不静默降级 |
+| DSH 缺失/版本错 | 安装官方 `>=0.2.1-rc.3 <0.4.0`；`dsh --version` 自检 |
+| DSH 0.4+ | 明确不支持；doctor 会 FAIL，不静默降级 |
 | Tailscale 未就绪/缺 authkey | tailscale/relay 方案要求 Tailscale 在线；先 `tailscale up`，或重新生成携带 auth key 的邀请包后重跑安装 |
 | 端口 19400 占用 | 设置 `MMCAS_A2A_PORT` 后重跑向导/重启；或关闭占用进程 |
 | pnpm install 失败 | 检查网络/代理；重试一次仍失败时看 profile 目录日志 |

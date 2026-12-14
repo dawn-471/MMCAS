@@ -18,7 +18,7 @@ workspace\                 # 工作区仓（或直接 git push）
 %LOCALAPPDATA%\mmcas\members.json  # 若存在
 ```
 
-3. 记录当前 DSH 版本：`dsh --version`（要求 `>=0.2.1-rc.3 <0.3.0`）。
+3. 记录当前 DSH 版本：`dsh --version`（要求 `>=0.2.1-rc.3 <0.4.0`）。
 
 ## 升级步骤
 
@@ -55,4 +55,4 @@ ERROR: v2.0 does not support legacy role packages. Download MMCAS-<version>-univ
 | doctor 报 `node-version` FAIL | 使用随包 Node 24（不要用系统旧 Node 覆盖 PATH） |
 | 工作区未克隆 | 检查 `--repo`/邀请包中的 repo 地址与网络/凭据 |
 | 旧 `providers.yaml` 含明文 key | 删除并用 `providers.example.yaml` 重建；key 放入 `secrets/<role>/provider.key` |
-| DSH 0.3+ | 明确不支持；降级到 0.2.x 或等待 MMCAS 适配 |
+| DSH 0.4+ | 明确不支持；降级到 0.3.x 或等待 MMCAS 适配 |

@@ -26,21 +26,37 @@ export function defaultInstallRoot() {
   return DEFAULT_ROOT;
 }
 
-/** Accept 0.2.1-rc.3 through 0.2.x; reject 0.1.x, 0.2.0, and 0.3+. */
+/** The DSH range doctor accepts, as written in fail messages. */
+export const SUPPORTED_DSH_RANGE = '>=0.2.1-rc.3 <0.4.0';
+
+/** Split a version string into comparable parts; null when it is not semver. */
 export function parseVersion(value) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(value || '').trim());
   if (!match) return null;
   return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), prerelease: match[4] || '' };
 }
 
+/**
+ * Accept the DSH releases MMCAS supports: 0.2.1-rc.3 through 0.3.x, where
+ * 0.3.0-rc.2 is the first 0.3 prerelease. Reject 0.1.x, 0.2.0, earlier 0.3
+ * prereleases, and 0.4+.
+ */
 export function versionSupported(value) {
   const version = parseVersion(value);
-  if (!version || version.major !== 0 || version.minor !== 2) return false;
-  if (version.patch > 1) return true;
-  if (version.patch < 1) return false;
-  if (!version.prerelease) return true;
-  const rc = /^rc\.(\d+)/.exec(version.prerelease);
-  return Boolean(rc && Number(rc[1]) >= 3);
+  if (!version || version.major !== 0) return false;
+  if (version.minor === 2) {
+    if (version.patch > 1) return true;
+    if (version.patch < 1) return false;
+    if (!version.prerelease) return true;
+    const rc2 = /^rc\.(\d+)/.exec(version.prerelease);
+    return Boolean(rc2 && Number(rc2[1]) >= 3);
+  }
+  if (version.minor === 3) {
+    if (version.patch > 0 || !version.prerelease) return true;
+    const rc3 = /^rc\.(\d+)/.exec(version.prerelease);
+    return Boolean(rc3 && Number(rc3[1]) >= 2);
+  }
+  return false;
 }
 
 export function compareVersions(a, b) {
@@ -80,8 +96,8 @@ function inspectAcl(dir, env) {
   // Microsoft.PowerShell.Security ("module could not be loaded"), which broke
   // doctor on CI while passing locally.
   // Use System32\whoami.exe: in an MSYS/Git-Bash PATH a bare `whoami` resolves
-  // to coreutils and returns only "zengx", which never matches icacls'
-  // "DOMAIN\\user" principal names.
+  // to coreutils and returns only the bare user name, which never matches
+  // icacls' "DOMAIN\\user" principal names.
   const systemRoot = env.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
   let who = run(path.join(systemRoot, 'System32', 'whoami.exe'), [], { env });
   if (who.error || who.status !== 0) who = run('whoami', [], { env });
@@ -232,14 +248,14 @@ export async function runChecks(options = {}) {
   // ---- official DSH installation ----
   if (cli.found) {
     if (versionSupported(cli.version)) ok('dsh-cli', `official CLI ${cli.version}${cli.path ? ` (${cli.path})` : ''}`);
-    else fail('dsh-cli-version', `dsh CLI ${cli.version} is outside the supported range >=0.2.1-rc.3 <0.3.0`, '安装 0.2.1-rc.3 至 0.2.x 的官方 DSH CLI');
+    else fail('dsh-cli-version', `dsh CLI ${cli.version} is outside the supported range ${SUPPORTED_DSH_RANGE}`, '安装 0.2.1-rc.3 至 0.3.x 的官方 DSH CLI');
   } else {
     warn('dsh-cli', `official dsh CLI not found on PATH (${cli.detail || 'not installed'})`, '从 https://github.com/deepseek-ai/deepseek-harness/releases 安装 DSH CLI');
   }
   if (desktop.found) {
     if (desktop.version && versionSupported(desktop.version)) ok('dsh-desktop', `official desktop ${desktop.version} (${desktop.dir})`);
     else if (!desktop.version) warn('dsh-desktop-version', `desktop found at ${desktop.dir}, but runtime.json has no desktopVersion`);
-    else fail('dsh-desktop-version', `desktop ${desktop.version} is outside the supported range >=0.2.1-rc.3 <0.3.0`, '升级或降级到受支持的 DSH 桌面端');
+    else fail('dsh-desktop-version', `desktop ${desktop.version} is outside the supported range ${SUPPORTED_DSH_RANGE}`, '升级或降级到受支持的 DSH 桌面端');
   } else {
     warn('dsh-desktop', 'official DeepSeek Harness desktop not found');
   }

@@ -21,6 +21,7 @@
 
 ### 变更
 
+- **DSH 0.3.x 适配（2026-12-14）**：DSH 兼容范围由 `>=0.2.1-rc.3 <0.3.0` 放宽到 `>=0.2.1-rc.3 <0.4.0`；`@mmcas/dsh-panel` 的 `engines.dsh`、doctor 的 `versionSupported()`（0.3.0-rc.2 起）与 `SUPPORTED_DSH_RANGE` 文案同步更新。0.3.0-rc.2 上实测：插件激活、客户端模块注入、同源 `/mmcas/api/state|team` 返回 200、A2A 19400 正常；0.4+ 仍明确拒绝。
 - **Node 24 LTS**：随包 Node 从 22 升级到 24（>=24.9.0，DSH CLI 要求）；doctor 低于 24.9.0 直接 FAIL。
 - **setup 两阶段**：先解压 Node + `wizard --plan-only`，按 `needsAdmin` 决定是否提权；elevated 阶段只执行系统步骤并复用已落地的 secrets。
 - **provider key**：`switch-provider` 支持 `--api-key-file`，通过 dsh `.credentials.yaml` 的 `MMCAS_PROVIDER_KEY` 引用；`providers.yaml` 只保留占位符。
@@ -61,7 +62,7 @@
 ### 兼容
 
 - workspace 数据格式（任务卡 v5、memory、notices、team.json）不变，但安装方式必须换成 universal 包。
-- DSH 兼容范围保持 `>=0.2.1-rc.3 <0.3.0`；0.3+ 明确拒绝。
+- DSH 兼容范围 `>=0.2.1-rc.3 <0.4.0`；0.4+ 明确拒绝。
 - 旧 `a2a-tokens.json` / per-role token 映射继续兼容一个版本。
 
 ## v1.8.1 — 2026-12-06

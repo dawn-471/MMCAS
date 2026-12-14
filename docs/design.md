@@ -136,7 +136,7 @@ git 保底：冲突永不静默丢失，冲突文件由人类裁决。
 
 - **git**：PortableGit 便携版塞包（免安装）。仓库访问用部署者预生成的细粒度 deploy key（每队友一把、限单仓、可吊销），通过加密邀请包在运行时导入 `secrets\<role>\id_ed25519`，**不进入安装 zip**。git author 署名各自角色。
 - **Tailscale**：部署者后台预生成 auth key（设过期时间 + tag），通过邀请包在运行时导入 `secrets\<role>\authkey.txt`；setup 提权阶段读取后经环境变量 `TS_AUTHKEY` 执行 `tailscale up`（不把 key 放到进程命令行）。设备归入部署者 tailnet；ACL 即互控开关。
-- **运行环境**：Node 24 LTS 便携 + pnpm + uv（Windows 单文件）随包；**官方 DSH 由用户自行安装**，MMCAS 只提供插件，setup/doctor 检测 `>=0.2.1-rc.3 <0.3.0`，Node 低于 24.9.0 直接 FAIL。
+- **运行环境**：Node 24 LTS 便携 + pnpm + uv（Windows 单文件）随包；**官方 DSH 由用户自行安装**，MMCAS 只提供插件，setup/doctor 检测 `>=0.2.1-rc.3 <0.4.0`，Node 低于 24.9.0 直接 FAIL。
 - **API 多源**：见 §5.5。
 
 ### 5.3 分发与升级
@@ -145,7 +145,7 @@ git 保底：冲突永不静默丢失，冲突文件由人类裁决。
 - 升级：**工作区内容**由同步守护自动 git pull；**包本体**整体替换安装目录，不动 `%LOCALAPPDATA%\mmcas`（secrets / dsh-home / trial workspace / logs）。
 - 凭据：只在运行时写入 `%LOCALAPPDATA%\mmcas\secrets\<role>`，`icacls` 去除继承（当前用户 + SYSTEM）；安装目录出现 `pkg/secrets` 即拒绝。
 - 运维：部署者经 Tailscale SSH 远程诊断修复（控制通道即运维通道）；面板/doctor 可输出结构化检查结果。
-- 版本纪律：DSH 由用户安装并保持官方更新；MMCAS 声明兼容范围 `>=0.2.1-rc.3 <0.3.0`。**用户升级 DSH 后先运行 `MMCAS-doctor.bat`，再重跑 poller / 压缩 / 面板回归**（预览期破坏性变更频繁；0.2.x 起 agent 平面迁至 agent preset，MMCAS 以同 id 覆盖 preset-standard 注入 Role）。
+- 版本纪律：DSH 由用户安装并保持官方更新；MMCAS 声明兼容范围 `>=0.2.1-rc.3 <0.4.0`。**用户升级 DSH 后先运行 `MMCAS-doctor.bat`，再重跑 poller / 压缩 / 面板回归**（预览期破坏性变更频繁；0.2.x 起 agent 平面迁至 agent preset，MMCAS 以同 id 覆盖 preset-standard 注入 Role）。
 
 ### 5.4 设备确认
 
@@ -306,7 +306,7 @@ default: deepseek
 
 - 远端仓库平台：**已定 GitHub 私有仓**（git 走 ssh.github.com:443）。仓库地址配置在 `%LOCALAPPDATA%\mmcas\workspace-repo.txt`（pack 时写入包内 config/），**不硬编码在脚本里**；Gitee 仅作网络不稳时的备选。
 - 人类沟通渠道：即时通讯工具（系统不接管）。
-- 待观察：dsh 预览期变动（官方安装由用户更新；MMCAS 声明 `>=0.2.1-rc.3 <0.3.0`，升级后先跑 doctor 再重跑 poller/压缩/面板回归）；极端单卡上下文（压缩之外由水位守门 + 交接纪律兜底）；notices 常态时延（秒级～分钟级，紧急走 steer）。
+- 待观察：dsh 预览期变动（官方安装由用户更新；MMCAS 声明 `>=0.2.1-rc.3 <0.4.0`，升级后先跑 doctor 再重跑 poller/压缩/面板回归）；极端单卡上下文（压缩之外由水位守门 + 交接纪律兜底）；notices 常态时延（秒级～分钟级，紧急走 steer）。
 - 上游反馈包（不与本仓混）：dsh 沙箱子进程间歇 `Access is denied` / 管道不可用（实战高频痛点，样本可提取）；单独整理。
 
 ## 11. 隐私与开源纪律
@@ -799,7 +799,7 @@ node {CORE}/taskcard/taskcard.mjs report tasks <id> --as <role> \
 |---|---|---|
 | Windows | 10/11 x64 | v2.0 仅支持 Windows |
 | Node.js（随包） | **24 LTS，>=24.9.0** | DSH CLI npm 包 `engines.node: >=24.9.0`；`download-vendor.sh` 探测 `v24.*`，doctor 的 `node-version` 检查低于 24.9.0 直接 FAIL |
-| DSH | `>=0.2.1-rc.3 <0.3.0` | 0.2.2-rc.5 为当前验证版本；0.3.x 明确拒绝 |
+| DSH | `>=0.2.1-rc.3 <0.4.0` | 0.3.0-rc.2 为当前验证版本；0.4+ 明确拒绝 |
 | pnpm | 11.x | 安装时由 `npm install -g pnpm` 获取；用于 profile `pnpm install` |
 | Git | PortableGit（随包） | 工作区克隆与同步 |
 | Tailscale | 1.102.3 MSI（随包） | 仅 team + tailscale/relay 方案安装 |

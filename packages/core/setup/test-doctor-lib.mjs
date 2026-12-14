@@ -25,7 +25,7 @@ function check(name, condition, extra) {
 // minimal install + profile fixtures
 const plugin = path.join(BASE, 'pkg', 'plugins', 'dsh-panel-mmcas');
 mkdirSync(plugin, { recursive: true });
-writeFileSync(path.join(plugin, 'package.json'), JSON.stringify({ name: '@mmcas/dsh-panel', engines: { dsh: '>=0.2.1-rc.3 <0.3.0' } }, null, 2));
+writeFileSync(path.join(plugin, 'package.json'), JSON.stringify({ name: '@mmcas/dsh-panel', engines: { dsh: '>=0.2.1-rc.3 <0.4.0' } }, null, 2));
 mkdirSync(path.join(BASE, 'workspace', '.git'), { recursive: true });
 mkdirSync(path.join(HOME, 'secrets', 'coder'), { recursive: true });
 writeFileSync(path.join(HOME, 'a2a-token.txt'), 'test-token\n');

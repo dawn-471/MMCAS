@@ -26,7 +26,7 @@ function check(name, condition, extra) {
 
 const plugin = path.join(BASE, 'pkg', 'plugins', 'dsh-panel-mmcas');
 mkdirSync(plugin, { recursive: true });
-writeFileSync(path.join(plugin, 'package.json'), JSON.stringify({ name: '@mmcas/dsh-panel', engines: { dsh: '>=0.2.1-rc.3 <0.3.0' } }, null, 2));
+writeFileSync(path.join(plugin, 'package.json'), JSON.stringify({ name: '@mmcas/dsh-panel', engines: { dsh: '>=0.2.1-rc.3 <0.4.0' } }, null, 2));
 writeFileSync(path.join(BASE, 'VERSION'), '2.0.0\n');
 mkdirSync(path.join(BASE, 'config'), { recursive: true });
 writeFileSync(path.join(BASE, 'config', 'providers.example.yaml'), 'providers:\n  - id: deepseek\n    api_key: sk-your-key-here\n');

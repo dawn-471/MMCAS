@@ -5,7 +5,7 @@
 
 ## v1.3 · dsh 0.2.1 适配（已发布，2026-10-29 / tag `v1.3.0`）
 
-- [x] **CLI + 桌面端统一适配官方 dsh**：兼容范围 `>=0.2.1-rc.3 <0.3.0`；profile / preset / 会话注入链路回归
+- [x] **CLI + 桌面端统一适配官方 dsh**：兼容范围 `>=0.2.1-rc.3 <0.4.0`；profile / preset / 会话注入链路回归
 - [x] **profile 合并式配置**：`write-config` / `switch-provider` / `install-bridge` 按条合并 `cordis.patch.yml`，保留 dsh 设置、已装插件与已有 panel 配置
 - [x] **桌面端接入**：`MMCAS-Desktop` 启动器、独立 `DSH_HOME`、`profiles/desktop` 自动生成、面板走同源 `/mmcas`（无独立端口）
 - [x] **standard preset 0.2.1 同步**：加入 `time-context` / `tool-schedule`，移除 `backgroundMode` / `tool-ralph` / 旧 subagent 行

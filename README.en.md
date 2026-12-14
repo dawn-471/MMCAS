@@ -45,7 +45,7 @@ v2.0 also offers **panel trial (solo)**: installs only the dsh panel plus a loca
 |---|---|
 | OS | Windows 10/11 x64 |
 | Disk | ~500 MB (bundled Node 24 / PortableGit / Tailscale / uv) |
-| DSH | Official DeepSeek Harness **CLI** (`dsh` command used by `MMCAS-Trial`/`MMCAS-Agent`), `>=0.2.1-rc.3 <0.3.0`; desktop users must launch it themselves with `DSH_HOME` |
+| DSH | Official DeepSeek Harness **CLI** (`dsh` command used by `MMCAS-Trial`/`MMCAS-Agent`), `>=0.2.1-rc.3 <0.4.0`; desktop users must launch it themselves with `DSH_HOME` |
 | Node | Bundled Node 24 LTS (>=24.9.0, required by the DSH CLI) |
 | Git / uv / pnpm | Git and uv are bundled; pnpm 11 is prepared by setup via corepack/npm (network required) |
 | Network | git remote for team mode; Tailscale/relay networks only for those transports |
